@@ -429,7 +429,7 @@ const SUIT_FA = { S: 'پیک', H: 'دل', D: 'خشت', C: 'گشنیز' };
 const RPS_E = { rock: '✊', paper: '✋', scissors: '✌️' };
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const fmt = n => Number(n || 0) >= 9e16 ? '∞' : Number(n || 0).toLocaleString('fa-IR');
+const fmt = n => Number(n) === Infinity ? '∞' : Number(n || 0).toLocaleString('fa-IR');
 const fmtPlain = n => Number(n || 0).toLocaleString('en-US');
 const toEn = s => String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
 const parseNum = s => { const v = parseInt(toEn(s).replace(/[^\d]/g, ''), 10); return isNaN(v) ? 0 : v; };
@@ -461,6 +461,20 @@ async function api(path, body, opts) {
     const er = new Error('auth'); er.auth = true; throw er;
   }
   if (!data) throw new Error('پاسخ نامعتبر از سرور');
+  if (S.maintenance && path !== 'me' && data.maintenance !== true) {
+    const er = new Error(S.maintenanceMessage || 'ربات در حال بروزرسانی است.');
+    er.maintenance = true; throw er; // A late response must not reopen a game during maintenance.
+  }
+  if ((data.code === 'maintenance' || data.maintenance === true) && !(path === 'me' && data.ok)) {
+    showMaintenance(data.maintenance_message || data.error);
+    const er = new Error(data.maintenance_message || data.error || 'ربات در حال بروزرسانی است.');
+    er.maintenance = true; throw er;
+  }
+  if (typeof data.balance_unlimited === 'boolean') S.unlimitedBalance = data.balance_unlimited;
+  if (data.user && typeof data.user.balance_unlimited === 'boolean') S.unlimitedBalance = data.user.balance_unlimited;
+  if (S.unlimitedBalance && data.game && data.game.state && data.game.state.my_balance !== undefined) {
+    data.game.state.my_balance = Infinity;
+  }
   if (data.balance !== undefined && !opts.deferBalance) setBalance(data.balance);
   if (!data.ok) { const er = new Error(data.error || 'خطا'); er.data = data; throw er; }
   return data;
@@ -473,21 +487,25 @@ function toast(msg, kind) {
   clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2800);
   if (kind === 'err') haptic('err');
 }
-function errToast(e) { if (e && e.auth) return; toast((e && e.message) || 'خطا', 'err'); }
+function errToast(e) { if (e && (e.auth || e.maintenance)) return; toast((e && e.message) || 'خطا', 'err'); }
 let balShown = 0;
+let balanceAnimation = 0;
 function setBalance(v) {
-  v = Number(v) || 0;
-  if (S.me) S.me.balance = v;
+  const animation = ++balanceAnimation;
   const el = $('#bal-v'), hero = $('#hero-bal');
-  if (S.me && S.me.unlimited) {
-    balShown = v;
-    el.textContent = '♾ بی‌نهایت';
-    hero.textContent = '♾ بی‌نهایت';
+  if (S.unlimitedBalance === true) {
+    if (S.me) { S.me.balance = Infinity; S.me.balance_unlimited = true; }
+    if (el) el.textContent = '∞';
+    if (hero) hero.textContent = '∞';
+    balShown = 0;
     return;
   }
+  v = Number(v) || 0;
+  if (S.me) { S.me.balance = v; S.me.balance_unlimited = false; }
   const from = balShown, to = v, t0 = performance.now(), dur = 600;
   if (from !== to) { $('#bal').classList.remove('bump'); void $('#bal').offsetWidth; $('#bal').classList.add('bump'); }
   const step = now => {
+    if (animation !== balanceAnimation) return;
     const k = Math.min(1, (now - t0) / dur), val = Math.round(from + (to - from) * (1 - Math.pow(1 - k, 3)));
     el.textContent = fmt(val); hero.textContent = fmt(val);
     if (k < 1) requestAnimationFrame(step);
@@ -525,6 +543,18 @@ function showAuthError() {
   $('#screen-home').innerHTML = `<div class="fatal"><div class="e">🔒</div><h3>نیاز به ورود دوباره</h3>
     <p style="color:var(--muted);line-height:2">مینی‌اپ را از دکمه «🎰 کازینو» داخل ربات باز کن.<br>اگر با پروکسی مشکل داری، در پیوی ربات بنویس <b>کازینو زربات</b> و دکمه «🌐 ورود مستقیم (مخصوص پروکسی)» را بزن.</p>
     <button class="btn btn-gold" onclick="location.reload()">🔄 تلاش دوباره</button></div>`;
+}
+function showMaintenance(message) {
+  S.maintenance = true;
+  S.maintenanceMessage = message || 'ربات در حال بروزرسانی است.';
+  S.screen = 'home';
+  stopAllTimers(); hideSplash();
+  closeModal(); closeSheet();
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  $('#screen-home').classList.add('active');
+  $('#screen-home').innerHTML = `<div class="fatal"><div class="e" style="font-family:serif;color:var(--gold)">↻</div>
+    <h3>ربات در حال بروزرسانی است</h3><p style="color:var(--muted);line-height:2">${esc(message || 'لطفاً کمی بعد دوباره سر بزن.')}</p>
+    <button class="btn btn-gold" onclick="location.reload()">بررسی دوباره</button></div>`;
 }
 function hideSplash() { const s = $('#splash'); if (s) { s.classList.add('out'); setTimeout(() => s.remove(), 450); } }
 function cardHtml(c, cls, attrs) {
@@ -572,6 +602,7 @@ function applyMe(d) {
     if (d.texts.hero_sub && $('#hero-sub')) $('#hero-sub').textContent = d.texts.hero_sub;
   }
   S.me = d.user; S.list = d.games || []; S.games = {}; S.list.forEach(g => S.games[g.key] = g);
+  S.unlimitedBalance = d.user.balance_unlimited === true || d.balance_unlimited === true;
   S.wheel = d.wheel_segments || []; S.solo = d.solo || null; S.turnTimeout = d.turn_timeout || 45;
   S.me.commission = (typeof d.commission === 'number') ? d.commission : 0.05;
   $('#me-name').textContent = S.me.name + (S.me.vip ? ' 👑' : ''); $('#me-avatar').textContent = initial(S.me.name);
@@ -579,7 +610,7 @@ function applyMe(d) {
   setBalance(S.me.balance);
 }
 async function refreshMe() {
-  try { const d = await api('me'); applyMe(d); if (S.screen === 'home') renderHome(); } catch (e) {}
+  try { const d = await api('me'); if (d.maintenance) { showMaintenance(d.maintenance_message); return; } applyMe(d); if (S.screen === 'home') renderHome(); } catch (e) {}
 }
 function renderHome() {
   if (!S.me) return;
@@ -1291,6 +1322,7 @@ async function boot() {
     const d = await api('me');
     initTgUi();
     applyMe(d); S.me.commission = d.commission;
+    if (d.maintenance) { showMaintenance(d.maintenance_message); return; }
     if (d.casino_off) {
       hideSplash();
       $('#screen-home').innerHTML = `<div class="fatal"><div class="e">⛔</div><h3>کازینو موقتاً غیرفعال است</h3><p style="color:var(--muted);line-height:2">${esc(d.off_msg || 'لطفاً بعداً تلاش کن.')}</p></div>`;
@@ -1302,10 +1334,11 @@ async function boot() {
     else if (d.queue) openQueue(d.queue);
   } catch (e) {
     if (e.auth) { showAuthError(); return; }
+    if (e.maintenance) return;
     hideSplash();
     $('#screen-home').innerHTML = `<div class="fatal"><div class="e">📡</div><h3>خطا در اتصال</h3><p style="color:var(--muted)">${esc(e.message)}</p><button class="btn btn-gold" onclick="location.reload()">🔄 تلاش دوباره</button></div>`;
   }
-  setInterval(() => { if (S.screen === 'home' && !S.authFailed && document.visibilityState === 'visible') api('balance').catch(() => {}); }, 20000);
+  setInterval(() => { if (S.screen === 'home' && !S.authFailed && !S.maintenance && document.visibilityState === 'visible') api('balance').catch(() => {}); }, 20000);
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.screen === 'game' && S.gameId && !(S.game && S.game.finished)) pollGame(); });
 boot();
