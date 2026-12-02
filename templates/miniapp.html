@@ -382,24 +382,18 @@ const qsp = new URLSearchParams(location.search);
 const hsp = new URLSearchParams(location.hash.replace(/^#/, ''));
 const URL_TOK = qsp.get('token') || hsp.get('token') || '';
 const URL_APP = qsp.get('app') === '1' || !!URL_TOK;
+const RAW_TG_DATA = (tg && tg.initData) || hsp.get('tgWebAppData') || qsp.get('tgWebAppData') || qsp.get('init_data') || '';
+const IN_TG = !!(RAW_TG_DATA || hsp.get('tgWebAppVersion') || hsp.get('tgWebAppPlatform') || window.TelegramWebviewProxy || (window.external && window.external.notify) || /Telegram/i.test(navigator.userAgent));
+// هرکس با لینک مستقیم دامنه (بیرون از تلگرام و بدون دکمه مینی‌اپ/پروکسی) وارد شد → مستقیم به صفحه ورود پنل مدیریت
+if (!IN_TG && !URL_APP) { location.replace('/admin'); }
 // پاک کردن توکن از آدرس مرورگر و نگه داشتن ?app=1 برای رفرش روی لینک پروکسی
 if (URL_TOK) { try { history.replaceState(null, '', '/?app=1'); } catch (e) {} }
 
 const AUTH = { initData: '', token: '' };
-function launchParams() { return new URLSearchParams(location.hash.replace(/^#/, '')); }
-function inTelegram() {
-  const hp = launchParams();
-  return !!((getTg() && getTg().initData) || hp.get('tgWebAppData') || qsp.get('tgWebAppData') ||
-    hp.get('tgWebAppVersion') || hp.get('tgWebAppPlatform') || window.TelegramWebviewProxy ||
-    window.TelegramWebviewProxyProto || (window.external && typeof window.external.notify === 'function') ||
-    /Telegram/i.test(navigator.userAgent));
-}
 function readAuth() {
   tg = getTg() || tg;
-  const hp = launchParams();
   // خواندن مستقیم tgWebAppData از hash/query (حتی اگر telegram-web-app.js روی پروکسی بلاک شود)
-  let idata = (tg && tg.initData) || hp.get('tgWebAppData') || hsp.get('tgWebAppData') ||
-    qsp.get('tgWebAppData') || qsp.get('init_data') || '';
+  let idata = (tg && tg.initData) || hsp.get('tgWebAppData') || qsp.get('tgWebAppData') || qsp.get('init_data') || '';
   if (!idata && location.hash) {
     const m = location.hash.match(/tgWebAppData=([^&]+)/);
     if (m) { try { idata = decodeURIComponent(m[1]); } catch (e) { idata = m[1]; } }
@@ -1287,19 +1281,14 @@ function initTgUi() {
 async function boot() {
   initTgUi();
   readAuth();
-  // telegram-web-app.js به‌صورت async لود می‌شود؛ پیش از تصمیم برای پنل منتظر initData بمان.
-  if (!URL_TOK && !(inTelegram() && AUTH.initData)) {
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      await sleep(200);
-      initTgUi();
-      readAuth();
-      if ((getTg() && getTg().initData) || launchParams().get('tgWebAppData') || hsp.get('tgWebAppData')) break;
-    }
+  // اگر داخل تلگرامیم ولی اسکریپت async هنوز نرسیده، کوتاه صبر کن تا شاید initData پر شود
+  if (!AUTH.initData && !AUTH.token && IN_TG) {
+    await sleep(450);
+    initTgUi(); readAuth();
   }
+  if (!IN_TG && !URL_APP) { location.replace('/admin'); return; }
   try {
-    // کوکی معتبرِ ورود قبلی هم اجازه دارد بازی‌ها را باز کند؛ هرگز قبل از این درخواست به پنل نرو.
-    const d = await api('me', {}, { silentAuth: true });
+    const d = await api('me');
     initTgUi();
     applyMe(d); S.me.commission = d.commission;
     if (d.casino_off) {
@@ -1312,15 +1301,7 @@ async function boot() {
     if (d.game_id) openGame(d.game_id);
     else if (d.queue) openQueue(d.queue);
   } catch (e) {
-    if (e.auth) {
-      // فقط درخواست عادیِ بدون هویت به پنل می‌رود؛ ورود مینی‌اپ ناموفق راهنمای ورود می‌بیند.
-      if (!inTelegram() && !URL_APP && location.pathname === '/') {
-        location.replace('/admin');
-      } else {
-        showAuthError();
-      }
-      return;
-    }
+    if (e.auth) { showAuthError(); return; }
     hideSplash();
     $('#screen-home').innerHTML = `<div class="fatal"><div class="e">📡</div><h3>خطا در اتصال</h3><p style="color:var(--muted)">${esc(e.message)}</p><button class="btn btn-gold" onclick="location.reload()">🔄 تلاش دوباره</button></div>`;
   }
