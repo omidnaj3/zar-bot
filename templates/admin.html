@@ -48,11 +48,6 @@ input:focus,select:focus,textarea:focus{border-color:var(--gold)}
 .cbox input[type=color]{width:42px;height:38px;padding:2px;border-radius:9px;cursor:pointer;flex:none}
 .cbox input[type=text]{width:92px;padding:6px 8px;direction:ltr;text-align:center;font-family:monospace}
 .preview-box{display:flex;flex-wrap:wrap;gap:10px;padding:16px;border-radius:14px;border:1px solid var(--line);margin-top:12px}
-.tg-sample{display:inline-block;padding:9px 12px;border-radius:9px;text-align:center;color:#fff;font-weight:800;font-size:13px;background:#2d6c88;white-space:nowrap}
-.tg-sample.primary{background:#3979d7}.tg-sample.success{background:#329b63}.tg-sample.danger{background:#d65058}
-.tg-menu-preview{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin:12px 0}
-.tg-menu-preview .tg-sample:nth-last-child(1):nth-child(odd){grid-column:span 2}
-.shop-move-form{background:rgba(245,196,81,.08);border-color:rgba(245,196,81,.3)}
 .ghost{background:rgba(255,255,255,.07);border:1px solid var(--line)}
 .sm{padding:6px 10px;font-size:13px;border-radius:9px}
 .results{display:grid;gap:8px;margin-top:12px}
@@ -98,7 +93,6 @@ a{color:var(--gold)}
   <header><h1>🛠 پنل مدیریت زربات</h1>
     <div class="row"><span id="bot-state" class="pill ok">🤖 ربات: روشن</span>
       <button class="btn red" id="bot-btn" onclick="toggleBot()">🔴 خاموش کردن بات</button>
-      <button class="btn ghost" onclick="openDbTab()">🗄 دیتابیس</button>
       <button class="btn ghost" onclick="loadStats()">🔄 بروزرسانی</button>
       <button class="btn ghost" onclick="doLogout()">🚪 خروج</button></div></header>
   <div id="pwwarn" class="warn hidden">⚠️ رمز پنل هنوز پیش‌فرض (<b>admin</b>) است. در Railway متغیرهای <code>ADMIN_USERNAME</code> و <code>ADMIN_PASSWORD</code> را تنظیم و ربات را ری‌استارت کن.</div>
@@ -223,7 +217,7 @@ a{color:var(--gold)}
       <h3>✏️ تغییر متن‌ها و دکمه‌های منو</h3>
       <div class="form">
         <label>پیام بخش/بازی غیرفعال<input id="tx-section_off" placeholder="⛔ این بخش موقتاً توسط مدیریت غیرفعال شده است."></label>
-        <label>پیام وقتی کل بات خاموش است (خالی = سکوت)<input id="tx-bot_off_msg" placeholder="🤖 ربات در حال بروزرسانی است..."></label>
+        <label>پیام بروزرسانی (خالی = پیام پیش‌فرض)<input id="tx-bot_off_msg" placeholder="ربات در حال بروزرسانی است."></label>
         <label>تیتر صفحه اصلی مینی‌اپ<input id="tx-miniapp_hero_title" placeholder="به قمارخانه زر خوش اومدی"></label>
         <label>زیرتیتر صفحه اصلی مینی‌اپ<input id="tx-miniapp_hero_sub" placeholder="بازی‌های سریع تک‌نفره یا رقابت زنده..."></label>
         <label>متن پیام «کازینو زربات»<input id="tx-casino_text" placeholder="خالی = متن پیش‌فرض"></label>
@@ -277,9 +271,8 @@ a{color:var(--gold)}
     </div>
 
     <div class="card">
-      <h3>🔘 رنگ واقعی دکمه‌های منوی اصلی تلگرام</h3>
-      <p class="muted" style="line-height:2">برای هر دکمه یکی از سبک‌های رسمی تلگرام را انتخاب کن: پیش‌فرض، آبی، سبز یا قرمز. رنگ واقعی پس‌زمینه تغییر می‌کند، نه متن یا ایموجی. نمایش رنگ به نسخه تلگرام کاربر بستگی دارد؛ پیام‌های قدیمی تغییر نمی‌کنند و باید /menu را دوباره باز کرد.</p>
-      <div class="tg-menu-preview" id="menu-preview"></div>
+      <h3>🔘 رنگ دکمه‌های منوی اصلی بات</h3>
+      <p class="muted" style="line-height:2">تلگرام رنگ واقعی برای دکمه‌های منوی اصلی ندارد؛ رنگ با یک ایموجی دایره رنگی قبل از متن دکمه نمایش داده می‌شود. برای هر دکمه یک رنگ انتخاب کن و «ذخیره و اعمال دیزاین» را بزن.</p>
       <div class="cgrid" id="menu-colors-grid"></div>
     </div>
   </section>
@@ -306,28 +299,7 @@ a{color:var(--gold)}
         <button class="tab" data-gc="item">💀 بازار سیاه</button>
         <button class="tab" data-gc="auto">⚔️ حمله خودکار</button>
       </div>
-      <div style="overflow-x:auto"><table><thead><tr><th>آیتم</th><th>قیمت</th><th>درآمد / تخریب / دفاع</th><th>وضعیت</th><th>مدیریت</th></tr></thead><tbody id="gi-list"></tbody></table></div>
-    </div>
-
-    <div class="card shop-move-form hidden" id="shop-move-form">
-      <h3>🛒 حذف برای عموم و افزودن به فروشگاه</h3>
-      <p class="muted" id="sm-title"></p>
-      <input type="hidden" id="sm-key">
-      <div class="form">
-        <label>قیمت فروشگاه (تومان)<input id="sm-price" inputmode="numeric" placeholder="مثلاً 50000"></label>
-        <label>قیمت استارز (اختیاری)<input id="sm-stars" inputmode="numeric" placeholder="۰ = غیرفعال"></label>
-      </div>
-      <label class="muted" style="display:grid;gap:6px;margin-top:12px">توضیحات محصول برای خریدار
-        <textarea id="sm-desc" rows="3" maxlength="500" placeholder="مثلاً پس از تأیید خرید، به انبارت اضافه می‌شود"></textarea>
-      </label>
-      <label class="muted" style="display:flex;align-items:center;gap:8px;margin:12px 0">
-        <input id="sm-purge" type="checkbox" style="width:auto"> آیتم‌های قبلی کاربران هم از انبار حذف شوند (پیش‌فرض: خیر)
-      </label>
-      <div class="row">
-        <button class="btn gold" onclick="saveMoveToShop()">💾 ثبت در فروشگاه و بستن خرید عمومی</button>
-        <button class="btn ghost" onclick="closeMoveToShop()">انصراف</button>
-      </div>
-      <p class="muted">بعد از خرید و تأیید سفارش، یک عدد از همین آیتم به انبار خریدار اضافه می‌شود.</p>
+      <div style="overflow-x:auto"><table><thead><tr><th>آیتم</th><th>قیمت</th><th>درآمد / تخریب / دفاع</th><th>وضعیت</th><th></th></tr></thead><tbody id="gi-list"></tbody></table></div>
     </div>
 
     <div class="card">
@@ -400,7 +372,7 @@ a{color:var(--gold)}
 'use strict';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fmt = n => Number(n || 0) >= 9e16 ? '♾ بی‌نهایت' : Number(n || 0).toLocaleString('fa-IR');
+const fmt = n => Number(n) === Infinity ? '∞' : Number(n || 0).toLocaleString('fa-IR');
 const num = v => { const s = String(v == null ? '' : v).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[^\d]/g, ''); return s ? parseInt(s, 10) : 0; };
 const dt = t => new Date(t * 1000).toLocaleString('fa-IR');
 let CAT = null, CUR = null;
@@ -448,6 +420,9 @@ async function api(path, body) {
   if (!d) throw new Error('پاسخ نامعتبر');
   if (!d.ok) throw new Error(d.error || 'خطا');
   if (d.warn) setTimeout(() => toast('⚠️ ' + d.warn, 'err'), 2900);
+  for (const u of [...(d.results || []), ...(d.admins || []), ...(d.user ? [d.user] : [])]) {
+    if (u.balance_unlimited === true || u.unlimited_balance === true) u.balance = Infinity;
+  }
   return d;
 }
 document.querySelectorAll('.tab').forEach(b => b.onclick = () => {
@@ -455,11 +430,6 @@ document.querySelectorAll('.tab').forEach(b => b.onclick = () => {
   ['users', 'vip', 'gifts', 'shop', 'orders', 'ctrl', 'design', 'game', 'db', 'admins'].forEach(t => $('#t-' + t).classList.toggle('hidden', b.dataset.t !== t));
   ({ vip: loadVips, gifts: loadGifts, shop: loadProducts, orders: loadOrders, ctrl: loadControls, design: loadDesign, game: loadGameItems, db: loadDbInfo, admins: loadAdmins }[b.dataset.t] || (() => {}))();
 });
-
-function openDbTab() {
-  document.querySelector('[data-t="db"]').click();
-  document.getElementById('t-db').scrollIntoView({ behavior: 'smooth', block: 'start' });
-}
 
 /* ── سازنده جایزه (مشترک کد هدیه و محصول) ── */
 function builderHtml(px) {
@@ -508,7 +478,7 @@ async function loadStats() {
 /* ── کاربران ── */
 async function toggleBot() {
   const off = $('#bot-state').className.includes('ok');
-  if (off && !confirm('⚠️ بات خاموش شود؟\nتا وقتی از همین پنل روشنش نکنی، دستور «زربات» پیام «ربات در حال بروزرسانی است» می‌دهد. این وضعیت بعد از ری‌استارت هم حفظ می‌شود.')) return;
+  if (off && !confirm('حالت بروزرسانی فعال شود؟\nربات برای همه، حتی ادمین‌ها، پیام بروزرسانی نمایش می‌دهد و فقط از پنل دوباره فعال می‌شود.')) return;
   try { const d = await api('bot/toggle', { off }); toast(d.off ? '🔴 بات خاموش شد' : '🟢 بات روشن شد', 'ok'); loadStats(); }
   catch (e) { toast(e.message, 'err'); }
 }
@@ -518,7 +488,7 @@ async function search() {
     const d = await api('search', { q });
     $('#results').innerHTML = d.results.length ? d.results.map(u => `<button class="res" onclick="openUser(${u.user_id})">
       <span><b>${esc(u.first_name || '—')}</b> ${u.username ? '<span class="muted">@' + esc(u.username) + '</span>' : ''}${u.banned ? ' <span class="pill no">🚫 بن</span>' : ''}<br><span class="muted">${u.user_id} · لول ${fmt(u.level)}</span></span>
-      <span class="big" style="font-size:15px">${u.is_admin ? '♾ بی‌نهایت' : fmt(u.balance)}</span></button>`).join('') : '<p class="muted">کاربری پیدا نشد</p>';
+      <span class="big" style="font-size:15px">${fmt(u.balance)}</span></button>`).join('') : '<p class="muted">کاربری پیدا نشد</p>';
     if (d.results.length === 1) openUser(d.results[0].user_id);
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -532,14 +502,14 @@ function renderUser() {
   const u = CUR; if (!u || !CAT) return;
   const tbl = (title, list, owned, kind, cap) => `<div class="card"><h3>${title}</h3><table><thead><tr><th>مورد</th><th>تعداد</th><th>مقدار</th><th></th></tr></thead><tbody>
     ${list.map(it => adjRow(`${it.emoji} ${esc(it.name)}${it.type === 'defense' ? ' <span class="pill">حداکثر ۱</span>' : ''}`, kind, (owned[it.key] || 0) + (cap ? ' / ' + cap : ''), it.key)).join('')}</tbody></table></div>`;
-  $('#user').innerHTML = `<div class="card"><div class="uhead"><div><div class="big">${esc(u.first_name || '—')} ${u.is_admin ? '<span class="pill ok">♾ کیف پول مدیریت</span>' : ''}</div>
+  $('#user').innerHTML = `<div class="card"><div class="uhead"><div><div class="big">${esc(u.first_name || '—')}</div>
       <span class="muted">${u.username ? '@' + esc(u.username) + ' · ' : ''}آیدی: ${u.user_id} · کارت: ${esc(u.card || '-')}</span><br>
       <span class="muted">درآمد روزانه: ${fmt(u.daily_income)} · 🏭 انبار لول ${fmt(u.warehouse_level || 1)} ${u.vip ? `· <span class="pill wait">👑 VIP (${fmt(u.vip_days)} روز)</span>` : ''}${u.in_game ? ' · 🎮 در بازی' : ''}${u.in_queue ? ' · ⏳ در صف' : ''}</span></div>
       <div class="row">${u.banned ? `<button class="btn green" onclick="toggleBan(false)">✅ رفع بن</button>` : `<button class="btn red" onclick="toggleBan(true)">🚫 بن کردن از ربات</button>`}
       <button class="btn ghost" onclick="openUser(${u.user_id})">🔄</button></div></div>
     ${u.banned ? '<div class="warn" style="margin:0 0 12px">🚫 این کاربر بن است: ربات برایش کار نمی‌کند، کسی نمی‌تواند به او حمله کند یا پول انتقال دهد.</div>' : ''}
     <table><thead><tr><th>مورد</th><th>فعلی</th><th>مقدار</th><th></th></tr></thead><tbody>
-      ${adjRow('💰 موجودی', 'coins', u.is_admin ? '♾ بی‌نهایت' : fmt(u.balance))}${adjRow('🏦 بانک', 'bank', fmt(u.bank))}${adjRow('⭐ لول', 'levels', fmt(u.level))}${adjRow('✨ XP', 'xp', fmt(u.xp))}</tbody></table>
+      ${adjRow('💰 موجودی', 'coins', fmt(u.balance))}${adjRow('🏦 بانک', 'bank', fmt(u.bank))}${adjRow('⭐ لول', 'levels', fmt(u.level))}${adjRow('✨ XP', 'xp', fmt(u.xp))}</tbody></table>
     ${u.gifts.length ? `<p class="muted">🎁 کدهای استفاده‌شده: ${u.gifts.map(g => '<code>' + esc(g.code) + '</code>').join(' ')}</p>` : ''}</div>
     <div class="grid2">${tbl('🏠 ملک‌ها', CAT.properties, u.properties, 'property', CAT.max_per_key)}${tbl('👷 کارگرها', CAT.workers, u.workers, 'worker', CAT.max_per_key)}</div>
     ${tbl('💀 اینونتوری بازار سیاه', CAT.items, u.items, 'item', 0)}`;
@@ -751,19 +721,18 @@ const PRESETS = {
   sunset:  { btn_primary: '#ea580c', btn_gold: '#facc15', btn_green: '#22c55e', btn_blue: '#fb7185', btn_gold_text: '#240f02', bg_color: '#0f0805' },
 };
 let CUR_DESIGN = Object.assign({}, PRESETS.classic);
-const MENU_COLORS = [['', 'پیش‌فرض (رنگ تم تلگرام)'], ['primary', 'آبی واقعی'], ['success', 'سبز واقعی'], ['danger', 'قرمز واقعی']];
+const MENU_COLORS = [['', 'بدون رنگ'], ['🔴', '🔴 قرمز'], ['🟠', '🟠 نارنجی'], ['🟡', '🟡 زرد'], ['🟢', '🟢 سبز'], ['🔵', '🔵 آبی'], ['🟣', '🟣 بنفش'], ['🟤', '🟤 قهوه‌ای'], ['⚫', '⚫ مشکی'], ['⚪', '⚪ سفید']];
 let CUR_MENU_COLORS = {};
 let MENU_BTNS = [];
 function renderMenuColorsGrid() {
   $('#menu-colors-grid').innerHTML = MENU_BTNS.map(b => `<div class="cbox">
-    <span class="tg-sample ${CUR_MENU_COLORS[b.key] || ''}" id="mc-prev-${b.key}">دکمه</span>
+    <span style="font-size:22px;flex:none" id="mc-prev-${b.key}">${CUR_MENU_COLORS[b.key] || '⬜'}</span>
     <div style="flex:1;min-width:0"><div style="font-size:12.5px;font-weight:700">${esc(b.label)}</div>
     <select id="mc-${b.key}" onchange="onMenuColor('${b.key}',this.value)" style="width:100%;margin-top:4px">
       ${MENU_COLORS.map(([v, l]) => `<option value="${v}" ${(CUR_MENU_COLORS[b.key] || '') === v ? 'selected' : ''}>${l}</option>`).join('')}
     </select></div></div>`).join('');
-  $('#menu-preview').innerHTML = MENU_BTNS.map(b => `<span class="tg-sample ${CUR_MENU_COLORS[b.key] || ''}">${esc(b.label)}</span>`).join('');
 }
-function onMenuColor(k, v) { CUR_MENU_COLORS[k] = v; renderMenuColorsGrid(); }
+function onMenuColor(k, v) { CUR_MENU_COLORS[k] = v; const p = $('#mc-prev-' + k); if (p) p.textContent = v || '⬜'; }
 function renderDesignGrid() {
   $('#design-grid').innerHTML = DESIGN_FIELDS.map(([k, lbl]) => `<div class="cbox">
     <input type="color" id="dc-${k}" value="${CUR_DESIGN[k]}" oninput="onPickColor('${k}',this.value)">
@@ -932,13 +901,13 @@ function renderGameItemsList() {
   const list = GAME_ITEMS[GAME_CAT] || [];
   $('#gi-list').innerHTML = list.length ? list.map(it => `<tr>
     <td><b>${esc(it.emoji || '')} ${esc(it.name)}</b><br><span class="muted">${esc(it._key)}${it.type ? ' · ' + (TYPE_LABEL[it.type] || it.type) : ''}</span>
-      ${it.market === false ? '<br><span class="pill wait">🔒 فقط از فروشگاه</span>' : ''}</td>
+      ${it.market === false ? '<br><span class="pill wait">🔒 فقط از فروشگاه</span>' : ''}${giShopBtns(it)}</td>
     <td style="white-space:nowrap">💰 ${fmt(it.price || 0)}${GAME_CAT === 'auto' ? ' <span class="muted">/ساعت</span>' : ''}</td>
     <td class="muted">${giExtra(it)}</td>
     <td><span class="pill ${it._active ? 'ok' : 'no'}">${it._active ? 'فعال' : 'غیرفعال'}</span></td>
     <td style="white-space:nowrap"><button class="btn ghost sm" onclick="editGameItem('${it._key}')">✏️</button>
       <button class="btn ${it._active ? 'red' : 'green'} sm" onclick="toggleGameItem('${it._key}')">${it._active ? '⏸' : '▶️'}</button>
-      <button class="btn red sm" onclick="deleteGameItem('${it._key}')">🗑</button>${giShopBtns(it)}</td></tr>`).join('')
+      <button class="btn red sm" onclick="deleteGameItem('${it._key}')">🗑</button></td></tr>`).join('')
     : '<tr><td colspan="5" class="muted">آیتمی در این دسته ثبت نشده</td></tr>';
 }
 function syncGameItemForm() {
@@ -1064,14 +1033,14 @@ function renderUser() {
     const left = t && t.active ? fmt(Math.floor(t.hours_left)) + ' ساعت' : 'غیرفعال';
     return adjRow(`${it.emoji} ${esc(it.name)}`, 'timed', `${left} <span class="muted">(کل خرید: ${fmt(t ? t.hours_bought : 0)})</span>`, it.key);
   }).join('');
-  $('#user').innerHTML = `<div class="card"><div class="uhead"><div><div class="big">${esc(u.first_name || '—')} ${u.is_admin ? '<span class="pill ok">♾ کیف پول مدیریت</span>' : ''}</div>
+  $('#user').innerHTML = `<div class="card"><div class="uhead"><div><div class="big">${esc(u.first_name || '—')}</div>
       <span class="muted">${u.username ? '@' + esc(u.username) + ' · ' : ''}آیدی: ${u.user_id} · کارت: ${esc(u.card || '-')}</span><br>
       <span class="muted">درآمد روزانه: ${fmt(u.daily_income)} · 🏭 انبار لول ${fmt(u.warehouse_level || 1)} ${u.vip ? `· <span class="pill wait">👑 VIP (${fmt(u.vip_days)} روز)</span>` : ''}${u.in_game ? ' · 🎮 در بازی' : ''}${u.in_queue ? ' · ⏳ در صف' : ''}</span></div>
       <div class="row">${u.banned ? `<button class="btn green" onclick="toggleBan(false)">✅ رفع بن</button>` : `<button class="btn red" onclick="toggleBan(true)">🚫 بن کردن از ربات</button>`}
       <button class="btn ghost" onclick="openUser(${u.user_id})">🔄</button></div></div>
     ${u.banned ? '<div class="warn" style="margin:0 0 12px">🚫 این کاربر بن است.</div>' : ''}
     <table><thead><tr><th>مورد</th><th>فعلی</th><th>مقدار</th><th></th></tr></thead><tbody>
-      ${adjRow('💰 موجودی', 'coins', u.is_admin ? '♾ بی‌نهایت' : fmt(u.balance))}${adjRow('🏦 بانک', 'bank', fmt(u.bank))}${adjRow('⭐ لول', 'levels', fmt(u.level))}${adjRow('✨ XP', 'xp', fmt(u.xp))}</tbody></table>
+      ${adjRow('💰 موجودی', 'coins', fmt(u.balance))}${adjRow('🏦 بانک', 'bank', fmt(u.bank))}${adjRow('⭐ لول', 'levels', fmt(u.level))}${adjRow('✨ XP', 'xp', fmt(u.xp))}</tbody></table>
     ${u.gifts.length ? `<p class="muted">🎁 کدهای استفاده‌شده: ${u.gifts.map(g => '<code>' + esc(g.code) + '</code>').join(' ')}</p>` : ''}</div>
     <div class="card"><h3>⚔️ حمله خودکار (ساعت)</h3><table><thead><tr><th>محصول</th><th>وضعیت فعلی</th><th>ساعت (+ اضافه / − کم)</th><th></th></tr></thead><tbody>${timedRows || '<tr><td colspan="4" class="muted">محصولی ثبت نشده</td></tr>'}</tbody></table></div>
     <div class="grid2">${tbl('🏠 ملک‌ها', CAT.properties, u.properties, 'property', CAT.max_per_key)}${tbl('👷 کارگرها', CAT.workers, u.workers, 'worker', CAT.max_per_key)}</div>
@@ -1081,50 +1050,19 @@ function renderUser() {
 function giShopBtns(it) {
   if (GAME_CAT !== 'item') return '';
   const locked = it.market === false;
-  return `<div style="margin-top:7px;white-space:normal;min-width:170px"><button class="btn gold sm" onclick="moveToShop('${it._key}')">${locked ? '🛒 ویرایش محصول فروشگاه' : '🛒 حذف برای عموم و افزودن به فروشگاه'}</button>${locked ? ` <button class="btn ghost sm" onclick="restoreMarket('${it._key}')">↩️ برگشت به بازار سیاه</button>` : ''}</div>`;
+  return `<div style="margin-top:6px;white-space:normal"><button class="btn gold sm" onclick="moveToShop('${it._key}')">${locked ? '🛒 تغییر قیمت فروشگاه' : '🛒 حذف برای عموم و افزودن به فروشگاه'}</button>${locked ? ` <button class="btn ghost sm" onclick="restoreMarket('${it._key}')">↩️ برگشت به بازار سیاه</button>` : ''}</div>`;
 }
 async function moveToShop(key) {
-  const it = (GAME_ITEMS.item || []).find(x => x._key === key);
-  if (!it) return;
-  $('#sm-key').value = key;
-  $('#sm-title').textContent = (it.emoji || '') + ' ' + it.name;
-  $('#sm-price').value = '';
-  $('#sm-stars').value = '';
-  $('#sm-desc').value = 'پس از تأیید خرید، به انبارت اضافه می‌شود و قابل استفاده است.';
-  $('#sm-purge').checked = false;
-  $('#shop-move-form').classList.remove('hidden');
-  $('#shop-move-form').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const it = (GAME_ITEMS.item || []).find(x => x._key === key); if (!it) return;
+  const p = prompt('قیمت «' + it.name + '» در فروشگاه چند تومان باشد؟');
+  if (p === null) return;
+  const toman = num(p);
+  if (!toman) { toast('قیمت را به تومان وارد کن', 'err'); return; }
+  const purge = confirm('«' + it.name + '» از بازار سیاه حذف و با قیمت ' + fmt(toman) + ' تومان به فروشگاه اضافه می‌شود.\n\nاز انبار کاربرانی که از قبل این آیتم را دارند هم پاک شود؟\n\nOK = پاک شود     Cancel = دست نخورد');
   try {
-    const d = await api('shop/products');
-    if ($('#sm-key').value !== key) return;
-    const product = (d.products || []).find(p => {
-      const r = p.rewards || {}, items = r.items || {};
-      return Object.keys(r).length === 1 && Object.keys(items).length === 1 && items[key] === 1;
-    });
-    if (product) {
-      $('#sm-price').value = product.price_toman || '';
-      $('#sm-stars').value = product.price_stars || '';
-      $('#sm-desc').value = product.description || $('#sm-desc').value;
-    }
-  } catch (e) { toast('قیمت قبلی بارگذاری نشد؛ قیمت جدید را وارد کن', 'err'); }
-}
-function closeMoveToShop() {
-  $('#shop-move-form').classList.add('hidden');
-  $('#sm-key').value = '';
-}
-async function saveMoveToShop() {
-  const key = $('#sm-key').value;
-  const price_toman = num($('#sm-price').value), price_stars = num($('#sm-stars').value);
-  const purge = $('#sm-purge').checked;
-  if (!key || (!price_toman && !price_stars)) { toast('قیمت تومانی یا استارز را وارد کن', 'err'); return; }
-  if (purge && !confirm('آیتم‌های موجود در انبار همه کاربران حذف شوند؟ این کار قابل برگشت نیست.')) return;
-  try {
-    const d = await api('gameitems/toshop', {
-      key, price_toman, price_stars, description: $('#sm-desc').value.trim(), purge
-    });
-    closeMoveToShop();
-    toast('🛒 ' + d.title + ' به فروشگاه منتقل شد' + (d.removed ? ' · ' + fmt(d.removed) + ' آیتم قدیمی حذف شد' : ''), 'ok');
-    await loadGameItems();
+    const d = await api('gameitems/toshop', { key, price_toman: toman, purge });
+    toast('🛒 «' + it.name + '» فقط از فروشگاه قابل خرید شد' + (purge ? ' — ' + fmt(d.removed || 0) + ' عدد از انبار کاربران پاک شد' : ''), 'ok');
+    loadGameItems();
   } catch (e) { toast(e.message, 'err'); }
 }
 async function restoreMarket(key) {
