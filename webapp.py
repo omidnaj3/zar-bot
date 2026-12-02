@@ -13,6 +13,7 @@
 """
 import asyncio
 import base64
+import contextvars
 import decimal
 import hashlib
 import hmac
@@ -71,8 +72,10 @@ VIP_BANK_RATE = 0.05                                          # سود روزا�
 BANK_LOCK_SECS = 5 * 3600                                     # قفل ۵ ساعته برداشت بانک پس از واریز
 
 _banned: set = set()                                          # کاربران بن‌شده (کش حافظه)
-_bot_off = False                                              # حالت خاموشی بات (از پنل مدیریت)
+_bot_off = True                                               # تا زمان خواندن وضعیت ذخیره‌شده از دیتابیس، امن بماند
 _admins: set = set()                                          # ادمین‌های افزوده‌شده از پنل (کش حافظه)
+_menu_private_chat = contextvars.ContextVar("zar_menu_private_chat", default=False)
+_menu_synced_chats: set[int] = set()
 _vip_expires: dict[int, float] = {}                           # user_id -> زمان انقضای VIP
 _warehouse_lvl: dict[int, int] = {}                           # user_id -> لول انبار (۱..۱۰)
 _bank_unlock: dict[int, float] = {}                           # user_id -> زمان باز شدن برداشت بانک
@@ -153,11 +156,29 @@ def _menu_button(key: str, default: str, **kwargs):
 
 def _menu_casino_button():
     from telegram import InlineKeyboardButton
-    btn = casino.miniapp_button(_mc("btn_casino", "🎰 کازینو"))
+    btn = casino.miniapp_button(_mc("btn_casino", "🎰 کازینو"), private=_menu_private_chat.get())
     style = _menu_colors.get("btn_casino", "")
     return InlineKeyboardButton(btn.text, url=btn.url, web_app=btn.web_app,
                                 callback_data=btn.callback_data,
                                 api_kwargs={"style": style} if style else None)
+
+
+async def _sync_telegram_menu(bot, chat_id=None):
+    """Menu پایین تلگرام را به دامنه WebApp همین سرویس وصل کن."""
+    from telegram import MenuButtonWebApp, WebAppInfo
+    url = casino.public_webapp_url()
+    if not url:
+        if chat_id is None:
+            logger.warning("آدرس مینی‌اپ تنظیم نیست؛ WEBAPP_PUBLIC_URL یا RAILWAY_PUBLIC_DOMAIN را بررسی کن")
+        return
+    try:
+        await bot.set_chat_menu_button(chat_id=chat_id,
+                                       menu_button=MenuButtonWebApp("کازینو زر", WebAppInfo(url=url)))
+    except Exception as exc:
+        if chat_id is not None:
+            _menu_synced_chats.discard(chat_id)
+        logger.warning("به‌روزرسانی Menu تلگرام برای %s ناموفق: %s", chat_id or "همه", exc)
+
 
 ADMIN_USERNAME = (os.getenv("ADMIN_USERNAME") or getattr(config, "ADMIN_USERNAME", "") or "admin").strip()
 ADMIN_PASSWORD = (os.getenv("ADMIN_PASSWORD") or getattr(config, "ADMIN_PASSWORD", "") or "admin").strip()
@@ -2151,7 +2172,33 @@ async def _h_casino_text(update, context):
             raise _stop()
     # فقط در چت خصوصی دکمه‌ی ورود مستقیم با توکن شخصی (برای پروکسی‌ها) نمایش داده می‌شود
     uid = update.effective_user.id if (msg and msg.chat.type == "private" and update.effective_user) else None
-    await msg.reply_text(casino_text(), parse_mode="HTML", reply_markup=casino.miniapp_keyboard(back=False, user_id=uid))
+    await msg.reply_text(casino_text(), parse_mode="HTML",
+                         reply_markup=casino.miniapp_keyboard(back=False, user_id=uid, private=uid is not None))
+    raise _stop()
+
+
+async def _h_casino_open(update, context):
+    """اگر لینک کوتاه BotFather تنظیم نشده، دکمه گروه لینک امن را در پیوی می‌فرستد."""
+    q = update.callback_query
+    uid = q.from_user.id
+    if _not_owner(q):
+        await _utils.safe_answer(q, "این منو برای شما نیست؛ /menu را بفرست.", show_alert=True)
+        raise _stop()
+    if _utils and not await _utils.verify_membership(update, context):
+        raise _stop()
+    if q.message and q.message.chat.type == "private":
+        await _utils.safe_answer(q)
+        m = await _utils.safe_edit(q, casino_text(), casino.miniapp_keyboard(user_id=uid, private=True))
+        if m:
+            _utils.remember_owner(m, uid)
+    else:
+        try:
+            m = await context.bot.send_message(uid, casino_text(), parse_mode="HTML",
+                                               reply_markup=casino.miniapp_keyboard(back=False, user_id=uid, private=True))
+            _utils.remember_owner(m, uid)
+            await _utils.safe_answer(q, "لینک کازینو به پیوی‌ات فرستاده شد.", show_alert=True)
+        except Exception:
+            await _utils.safe_answer(q, "اول ربات را در پیوی /start کن، بعد کازینو را باز کن.", show_alert=True)
     raise _stop()
 
 
@@ -2162,7 +2209,8 @@ async def _h_legacy_cb(update, context):
     if owner and q.data in ("game:menu", "game:casino") and _utils:
         await _utils.safe_answer(q)
         pv_uid = uid if (q.message and q.message.chat.type == "private") else None
-        m = await _utils.safe_edit(q, casino_text(), casino.miniapp_keyboard(user_id=pv_uid))
+        m = await _utils.safe_edit(q, casino_text(), casino.miniapp_keyboard(
+            user_id=pv_uid, private=pv_uid is not None))
         if m:
             _utils.remember_owner(m, uid)
     else:
@@ -2712,6 +2760,7 @@ def setup_bot(app):
                               TypeHandler, filters)
     patch_bot_ui()
     app.add_handler(TypeHandler(Update, _h_bot_gate), group=-100)  # حالت خاموشی/بن → ربات جواب نمی‌دهد
+    app.add_handler(CallbackQueryHandler(_h_casino_open, pattern=r"^casino:open$"), group=-2)
     app.add_handler(CallbackQueryHandler(_h_check_membership, pattern=r"^check_membership$"), group=-2)
     app.add_handler(CallbackQueryHandler(_h_lb_cb, pattern=r"^lb:"), group=-2)
     app.add_handler(CommandHandler("start", _h_start_shop, filters=filters.ChatType.PRIVATE), group=-2)
@@ -2745,6 +2794,10 @@ def setup_bot(app):
         if old_init:
             await old_init(application)
         try:
+            await _load_bot_state()
+        except Exception:
+            logger.exception("خواندن وضعیت خاموشی ربات ناموفق؛ برای ایمنی خاموش می‌ماند")
+        try:
             await start_webapp()
         except Exception:
             logger.exception("start_webapp ناموفق")
@@ -2766,6 +2819,7 @@ def setup_bot(app):
             await _load_warehouse_damage()
         except Exception:
             logger.exception("بارگذاری ادمین/VIP/تنظیمات ناموفق")
+        await _sync_telegram_menu(application.bot)
 
     async def _post_shutdown(application):
         try:
@@ -3020,6 +3074,12 @@ async def _get_setting(k: str, default: str = "") -> str:
     await _ensure_tables()
     r = await _fetch("SELECT v FROM zar_settings WHERE k=%s", (k,), one=True)
     return (r["v"] if r else "") or default
+
+
+async def _load_bot_state():
+    """خاموشی بعد از ری‌استارت Railway نیز از دیتابیس بازیابی می‌شود."""
+    global _bot_off
+    _bot_off = (await _get_setting("bot_off", "0")) == "1"
 
 
 async def _set_setting(k: str, v: str):
@@ -3519,17 +3579,26 @@ async def _h_bot_gate(update, context):
     u = update.effective_user
     if not u:
         return
+    chat = update.effective_chat
+    private = bool(chat and chat.type == "private")
+    _menu_private_chat.set(private)
+    if private and u.id not in _menu_synced_chats and casino.public_webapp_url():
+        _menu_synced_chats.add(u.id)
+        _spawn(_sync_telegram_menu(context.bot, chat_id=u.id))
     is_adm = u.id in _owner_ids()
-    if _bot_off and not is_adm:
-        off_msg = _ctrl_text("bot_off_msg", "")
-        if off_msg:
-            try:
-                if update.callback_query:
-                    await update.callback_query.answer(off_msg[:190], show_alert=True)
-                elif update.effective_chat and update.effective_chat.type == "private" and update.effective_message:
-                    await update.effective_message.reply_text(off_msg)
-            except Exception:
-                pass
+    msg = update.effective_message
+    text = msg.text.strip() if msg and msg.text else ""
+    if _bot_off and (not is_adm or text == "زربات"):
+        off_msg = _ctrl_text("bot_off_msg", "🤖 ربات در حال بروزرسانی است. لطفاً کمی بعد دوباره تلاش کن.")
+        try:
+            if update.pre_checkout_query:
+                await update.pre_checkout_query.answer(ok=False, error_message=off_msg[:190])
+            elif update.callback_query:
+                await update.callback_query.answer(off_msg[:190], show_alert=True)
+            elif msg and (private or text == "زربات" or text.startswith("/")):
+                await msg.reply_text(off_msg)
+        except Exception:
+            logger.exception("ارسال پیام حالت بروزرسانی ناموفق بود")
         raise _stop()
     if u.id in _banned:
         pass
@@ -4144,10 +4213,10 @@ async def admin_gamesettings_save(request, body):
 async def admin_bot_toggle(request, body):
     """خاموش/روشن کردن بات از پنل مدیریت"""
     global _bot_off
-    if isinstance(body.get("off"), bool):
-        _bot_off = body["off"]
-    else:
-        _bot_off = not _bot_off
+    new_off = body["off"] if isinstance(body.get("off"), bool) else not _bot_off
+    # اول ذخیره کن تا خطای دیتابیس وضعیت ربات و پنل را ناسازگار نکند.
+    await _set_setting("bot_off", "1" if new_off else "0")
+    _bot_off = new_off
     logger.warning(f"🤖 بات {'🔴 خاموش' if _bot_off else '🟢 روشن'} شد (از پنل مدیریت)")
     for admin_id in _owner_ids():
         await _notify(admin_id, f"🤖 وضعیت ربات تغییر کرد:\n{'🔴 <b>خاموش</b> — ربات به جز ادمین‌ها جواب نمی‌دهد' if _bot_off else '🟢 <b>روشن</b>'}")
@@ -4343,7 +4412,8 @@ async def handle_index(request):
 
 
 async def handle_health(request):
-    return _json({"ok": True, "redis": _redis_on(), "games": len(_active_games), "queue": len(_waiting)})
+    return _json({"ok": True, "redis": _redis_on(), "games": len(_active_games),
+                  "queue": len(_waiting), "public_url": casino.public_webapp_url(), "bot_off": _bot_off})
 
 
 def create_app() -> web.Application:
@@ -4419,6 +4489,7 @@ async def start_webapp(*args, **kwargs):
             logger.info("🤖 setup_bot به‌صورت خودکار روی Application ربات اعمال شد")
             setup_bot(tg_app)
             await _ensure_tables()
+            await _load_bot_state()
             await _load_bans()
             await _load_admins()
             await _sync_admin_money_safe()
