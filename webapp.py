@@ -13,7 +13,6 @@
 """
 import asyncio
 import base64
-import contextvars
 import decimal
 import hashlib
 import hmac
@@ -27,6 +26,7 @@ import re
 import secrets
 import time
 import urllib.parse
+from contextvars import ContextVar
 from pathlib import Path
 
 import aiomysql
@@ -72,10 +72,18 @@ VIP_BANK_RATE = 0.05                                          # سود روزا�
 BANK_LOCK_SECS = 5 * 3600                                     # قفل ۵ ساعته برداشت بانک پس از واریز
 
 _banned: set = set()                                          # کاربران بن‌شده (کش حافظه)
-_bot_off = True                                               # تا زمان خواندن وضعیت ذخیره‌شده از دیتابیس، امن بماند
+_bot_off = False                                              # حالت خاموشی بات (از پنل مدیریت)
+MAINTENANCE_MESSAGE = "ربات در حال بروزرسانی است."
+_bot_chat_type = ContextVar("zar_bot_chat_type", default=None)
+_bot_runtime_loaded = False
+_bot_runtime_checked = 0.0
+_bot_runtime_lock = asyncio.Lock()
+_maintenance_transition = False
+_runtime_message = MAINTENANCE_MESSAGE
+_runtime_changed_at = 0
+_menu_sync_state = {"url": "", "menu_url": "", "updated_at": 0, "error": ""}
+_private_menu_sync = {}
 _admins: set = set()                                          # ادمین‌های افزوده‌شده از پنل (کش حافظه)
-_menu_private_chat = contextvars.ContextVar("zar_menu_private_chat", default=False)
-_menu_synced_chats: set[int] = set()
 _vip_expires: dict[int, float] = {}                           # user_id -> زمان انقضای VIP
 _warehouse_lvl: dict[int, int] = {}                           # user_id -> لول انبار (۱..۱۰)
 _bank_unlock: dict[int, float] = {}                           # user_id -> زمان باز شدن برداشت بانک
@@ -123,9 +131,9 @@ _DEFAULT_DESIGN = {
 _controls: dict = {"disabled_games": [], "disabled_sections": [], "texts": {}}
 _design: dict = dict(_DEFAULT_DESIGN)
 
-# سبک‌های رسمی رنگ دکمه اینلاین تلگرام (Bot API 9.4).
-MENU_COLORS = ("", "primary", "success", "danger")
-_OLD_MENU_COLORS = {"🔵": "primary", "🟢": "success", "🔴": "danger"}
+# ─── رنگ دکمه‌های منوی اصلی بات ───
+# Telegram button styles; arbitrary hex colors only apply to the web app.
+MENU_COLORS = ["", "primary", "success", "danger"]
 MENU_BUTTONS = [
     ("btn_bank", "🏦 بانک"),
     ("btn_prop", "🏠 ملک‌ها"),
@@ -144,41 +152,19 @@ _menu_colors: dict = {}
 
 
 def _mc(key: str, default: str) -> str:
-    """متن دکمه بدون ایموجی رنگ؛ رنگ واقعی از فیلد style تلگرام می‌آید."""
+    """Keep text unchanged; send the actual color separately as Bot API style."""
     return _ctrl_text(key, default)
 
 
-def _menu_button(key: str, default: str, **kwargs):
+def _style_menu_button(button, key: str):
     from telegram import InlineKeyboardButton
     style = _menu_colors.get(key, "")
-    return InlineKeyboardButton(_mc(key, default), api_kwargs={"style": style} if style else None, **kwargs)
-
-
-def _menu_casino_button():
-    from telegram import InlineKeyboardButton
-    btn = casino.miniapp_button(_mc("btn_casino", "🎰 کازینو"), private=_menu_private_chat.get())
-    style = _menu_colors.get("btn_casino", "")
-    return InlineKeyboardButton(btn.text, url=btn.url, web_app=btn.web_app,
-                                callback_data=btn.callback_data,
-                                api_kwargs={"style": style} if style else None)
-
-
-async def _sync_telegram_menu(bot, chat_id=None):
-    """Menu پایین تلگرام را به دامنه WebApp همین سرویس وصل کن."""
-    from telegram import MenuButtonWebApp, WebAppInfo
-    url = casino.public_webapp_url()
-    if not url:
-        if chat_id is None:
-            logger.warning("آدرس مینی‌اپ تنظیم نیست؛ WEBAPP_PUBLIC_URL یا RAILWAY_PUBLIC_DOMAIN را بررسی کن")
-        return
-    try:
-        await bot.set_chat_menu_button(chat_id=chat_id,
-                                       menu_button=MenuButtonWebApp("کازینو زر", WebAppInfo(url=url)))
-    except Exception as exc:
-        if chat_id is not None:
-            _menu_synced_chats.discard(chat_id)
-        logger.warning("به‌روزرسانی Menu تلگرام برای %s ناموفق: %s", chat_id or "همه", exc)
-
+    payload = button.to_dict()
+    payload.pop("style", None)
+    if style in ("primary", "success", "danger"):
+        payload["style"] = style
+    # PTB 21.x preserves unknown Bot API fields through api_kwargs.
+    return InlineKeyboardButton.de_json(payload)
 
 ADMIN_USERNAME = (os.getenv("ADMIN_USERNAME") or getattr(config, "ADMIN_USERNAME", "") or "admin").strip()
 ADMIN_PASSWORD = (os.getenv("ADMIN_PASSWORD") or getattr(config, "ADMIN_PASSWORD", "") or "admin").strip()
@@ -354,6 +340,8 @@ async def _body(request: web.Request) -> dict:
 
 
 async def _balance(uid: int) -> int:
+    if await _wallet_is_unlimited(uid):
+        return ADMIN_INF
     try:
         u = await db.get_user(uid)
         return int(u["balance"]) if u else 0
@@ -440,7 +428,10 @@ def _track(uid: int, game_key: str, solo: bool, won: bool, bet: int = 0):
 
 
 async def _take_bet(uid: int, game_key: str, bet) -> str | None:
-    if (_bot_off or _section_disabled("casino")) and uid not in _owner_ids():
+    await _load_bot_runtime(force=True)
+    if _bot_paused():
+        return _maintenance_message()
+    if _section_disabled("casino") and uid not in _owner_ids():
         return _ctrl_text("section_off", "⛔ کازینو موقتاً توسط مدیریت غیرفعال شده است.")
     if _game_disabled(game_key) and uid not in _owner_ids():
         return _ctrl_text("section_off", "⛔ این بازی موقتاً توسط مدیریت غیرفعال شده است.")
@@ -455,6 +446,9 @@ async def _take_bet(uid: int, game_key: str, bet) -> str | None:
         return f"حداکثر شرط {_fmt(g['max_bet'])} است"
     if not await db.deduct_balance(uid, bet):
         return "موجودی کافی نیست"
+    if _bot_paused():
+        await db.add_balance(uid, bet)
+        return _maintenance_message()
     return None
 
 
@@ -991,6 +985,19 @@ async def _get_user_for_request(request: web.Request) -> dict | None:
 
 def _auth(handler):
     async def wrapper(request: web.Request):
+        if _db_busy:
+            return _err(_maintenance_message(), 503, "maintenance")
+        if _maintenance_transition:
+            return _err(_maintenance_message(), 503, "maintenance")
+        try:
+            await _load_bot_runtime()
+        except Exception:
+            logger.exception("Cannot read persisted bot state")
+            return _err(MAINTENANCE_MESSAGE, 503, "maintenance")
+        allowed_while_paused = {"api_me", "api_balance", "api_match_cancel", "api_match_status",
+                                "api_game_state", "api_game_leave", "api_solo_state"}
+        if _bot_paused() and handler.__name__ not in allowed_while_paused:
+            return _err(_maintenance_message(), 503, "maintenance")
         user = await _get_user_for_request(request)
         if not user:
             return _err("احراز هویت ناموفق بود — مینی‌اپ را از داخل ربات باز کن", 401, "auth")
@@ -998,6 +1005,18 @@ def _auth(handler):
             return _err("🚫 شما از ربات محروم شده‌اید", 403, "banned")
         try:
             resp = await handler(request, user)
+            if resp.content_type == "application/json" and resp.body:
+                payload = json.loads(resp.body)
+                if isinstance(payload, dict):
+                    unlimited = await _wallet_is_unlimited(user["user_id"])
+                    payload["balance_unlimited"] = unlimited
+                    payload["wallet_policy_version"] = WALLET_POLICY_VERSION
+                    payload["maintenance"] = _bot_paused()
+                    payload["maintenance_message"] = _maintenance_message()
+                    if isinstance(payload.get("user"), dict):
+                        payload["user"]["balance_unlimited"] = unlimited
+                        payload["user"]["balance_display"] = "∞" if unlimited else _fmt_plain(payload["user"].get("balance", 0))
+                    resp.body = json.dumps(payload, ensure_ascii=False, default=_json_default).encode("utf-8")
             # ست کردن کوکی نشست امضاشده برای پایداری ورود روی پروکسی‌ها
             if not request.cookies.get(USER_COOKIE):
                 _set_user_cookie(request, resp, user["user_id"])
@@ -1361,13 +1380,12 @@ async def api_me(request, user):
         refunded = await _reclaim_orphan(uid)
     g = _active_game_of(uid)
     is_adm = uid in _owner_ids()
-    casino_off = (_bot_off or _section_disabled("casino")) and not is_adm
+    casino_off = _bot_paused() or (_section_disabled("casino") and not is_adm)
     enabled_games = [dict(key=k, **v) for k, v in GAMES.items() if is_adm or not _game_disabled(k)]
     return _json({
         "ok": True,
         "user": {"id": uid, "name": _uname(user), "balance": await _balance(uid),
                  "level": _calc_level(int(user.get("total_xp", 0) or 0)),
-                 "unlimited": is_adm,
                  "vip": is_vip(uid), "vip_days": vip_days_left(uid)},
         "games": enabled_games, "commission": COMMISSION_RATE,
         "match_timeout": MATCH_TIMEOUT, "turn_timeout": TURN_TIMEOUT, "max_bet": MAX_BET,
@@ -1375,7 +1393,7 @@ async def api_me(request, user):
         "solo": _solo_view(_solo_sessions.get(uid)), "refunded": refunded,
         "design": dict(_design),
         "casino_off": casino_off,
-        "off_msg": _ctrl_text("section_off", "⛔ کازینو موقتاً توسط مدیریت غیرفعال شده است."),
+        "off_msg": _maintenance_message() if _bot_paused() else _ctrl_text("section_off", "⛔ کازینو موقتاً توسط مدیریت غیرفعال شده است."),
         "texts": {
             "hero_title": _ctrl_text("miniapp_hero_title", ""),
             "hero_sub": _ctrl_text("miniapp_hero_sub", ""),
@@ -1520,6 +1538,8 @@ async def _sweeper():
     while True:
         try:
             await asyncio.sleep(SWEEP_INTERVAL)
+            if _db_busy:
+                continue
             now = time.time()
             async with _matchmaking_lock:
                 for uid, w in list(_waiting.items()):
@@ -1621,7 +1641,10 @@ def _admin(handler):
             if request.headers.get("Authorization"):
                 fails.append(now)
             return _err("نیاز به ورود", 401, "auth")
+        if _db_busy:
+            return _err("عملیات دیتابیس در حال انجام است؛ پس از پایان دوباره تلاش کن.", 409)
         try:
+            await _refresh_wallet_roles()
             if request.method == "POST":
                 return await handler(request, await _body(request))
             return await handler(request, {})
@@ -1677,6 +1700,7 @@ async def _user_detail(uid: int) -> dict | None:
                      "created_at FROM users WHERE user_id=%s", (uid,), one=True)
     if not u:
         return None
+    unlimited = await _wallet_is_unlimited(uid)
     assets = await _fetch("SELECT asset_type, asset_key, COUNT(*) AS c, SUM(daily_income) AS inc FROM assets "
                           "WHERE user_id=%s GROUP BY asset_type, asset_key", (uid,))
     inv = await _fetch("SELECT item_key, COUNT(*) AS c FROM inventory WHERE user_id=%s GROUP BY item_key", (uid,))
@@ -1688,7 +1712,10 @@ async def _user_detail(uid: int) -> dict | None:
     xp = int(u["total_xp"] or 0)
     return {
         "user_id": int(u["user_id"]), "username": u["username"], "first_name": u["first_name"],
-        "balance": int(u["balance"] or 0), "bank": int(u["bank_balance"] or 0), "xp": xp, "level": _calc_level(xp),
+        "balance": ADMIN_INF if unlimited else int(u["balance"] or 0),
+        "balance_unlimited": unlimited, "unlimited_balance": unlimited,
+        "balance_display": "∞" if unlimited else _fmt_plain(u["balance"] or 0),
+        "bank": int(u["bank_balance"] or 0), "xp": xp, "level": _calc_level(xp),
         "card": u["card_number"], "created_at": u["created_at"],
         "properties": {r["asset_key"]: int(r["c"]) for r in assets if r["asset_type"] == "property"},
         "workers": {r["asset_key"]: int(r["c"]) for r in assets if r["asset_type"] == "worker"},
@@ -1696,7 +1723,6 @@ async def _user_detail(uid: int) -> dict | None:
         "items": {r["item_key"]: int(r["c"]) for r in inv},
         "gifts": [{"code": g["code"], "at": float(g["redeemed_at"])} for g in gifts],
         "in_game": uid in _user_games, "in_queue": uid in _waiting, "banned": uid in _banned,
-        "is_admin": uid in _owner_ids(),
         "vip": is_vip(uid), "vip_days": vip_days_left(uid),
         "vip_expires": float(_vip_expires.get(uid, 0)) if is_vip(uid) else None,
         "warehouse_level": await get_warehouse_level(uid),
@@ -1705,7 +1731,8 @@ async def _user_detail(uid: int) -> dict | None:
 
 async def admin_page(request):
     try:
-        html_txt = ADMIN_HTML.read_text(encoding="utf-8")
+        panel_path = BASE_DIR / "index.html"
+        html_txt = (panel_path if panel_path.is_file() else ADMIN_HTML).read_text(encoding="utf-8")
     except FileNotFoundError:
         return web.Response(text="templates/admin.html پیدا نشد", status=500)
     return web.Response(text=html_txt, content_type="text/html", charset="utf-8")
@@ -1713,6 +1740,7 @@ async def admin_page(request):
 
 @_admin
 async def admin_stats(request, body):
+    await _load_bot_runtime()
     adm = sorted(_owner_ids())                     # کیف پول «بی‌نهایتِ» ادمین‌ها در جمع کل حساب نمی‌شود
     cond = f"user_id NOT IN ({','.join(['%s'] * len(adm))})" if adm else "1=1"
     s = await _fetch(f"SELECT COUNT(*) AS users, COALESCE(SUM(IF({cond}, balance, 0)),0) AS bal, "
@@ -1745,9 +1773,10 @@ async def admin_search(request, body):
                             "ORDER BY balance DESC LIMIT 20", (like, like))
     return _json({"ok": True, "results": [{
         "user_id": int(r["user_id"]), "username": r["username"], "first_name": r["first_name"],
-        "balance": int(r["balance"] or 0), "bank": int(r["bank_balance"] or 0),
-        "level": _calc_level(int(r["total_xp"] or 0)), "banned": int(r["user_id"]) in _banned,
-        "is_admin": int(r["user_id"]) in _owner_ids()} for r in rows]})
+        "balance": ADMIN_INF if int(r["user_id"]) in _owner_ids() else int(r["balance"] or 0),
+        "balance_unlimited": int(r["user_id"]) in _owner_ids() and int(r["user_id"]) not in _banned,
+        "bank": int(r["bank_balance"] or 0),
+        "level": _calc_level(int(r["total_xp"] or 0)), "banned": int(r["user_id"]) in _banned} for r in rows]})
 
 
 @_admin
@@ -2065,20 +2094,27 @@ def patch_bot_ui():
         from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as M
 
         def build_main_menu_kb():
-            return M([
-                [_menu_button("btn_bank", "🏦 بانک", callback_data="bank:menu"),
-                 _menu_button("btn_prop", "🏠 ملک‌ها", callback_data="prop:menu")],
-                [_menu_button("btn_worker", "👷 کارگرها", callback_data="worker:menu"),
-                 _menu_casino_button()],
-                [_menu_button("btn_mission", "🎯 ماموریت‌ها", callback_data="mission:menu"),
-                 _menu_button("btn_transfer", "💸 انتقال", callback_data="transfer:start")],
-                [_menu_button("btn_kabareh", "🎭 کاباره زر", callback_data="kabareh:menu"),
-                 _menu_button("btn_lb", "🏆 لیدربورد", callback_data="lb:menu")],
-                [_menu_button("btn_bm", "💀 بازار سیاه", callback_data="bm:menu:0"),
-                 _menu_button("btn_shop", "💎 خرید کوین و لول", callback_data="shop:menu")],
-                [_menu_button("btn_auto", "⚔️ حمله خودکار", callback_data="auto:menu")],
-                [_menu_button("btn_help", "📚 راهنما", callback_data="help:menu")],
-            ])
+            rows = [
+                [B(_mc("btn_bank", "🏦 بانک"), callback_data="bank:menu"),
+                 B(_mc("btn_prop", "🏠 ملک‌ها"), callback_data="prop:menu")],
+                [B(_mc("btn_worker", "👷 کارگرها"), callback_data="worker:menu"),
+                 casino.miniapp_button(_mc("btn_casino", "🎰 کازینو"))],
+                [B(_mc("btn_mission", "🎯 ماموریت‌ها"), callback_data="mission:menu"),
+                 B(_mc("btn_transfer", "💸 انتقال"), callback_data="transfer:start")],
+                [B(_mc("btn_kabareh", "🎭 کاباره زر"), callback_data="kabareh:menu"),
+                 B(_mc("btn_lb", "🏆 لیدربورد"), callback_data="lb:menu")],
+                [B(_mc("btn_bm", "💀 بازار سیاه"), callback_data="bm:menu:0"),
+                 B(_mc("btn_shop", "💎 خرید کوین و لول"), callback_data="shop:menu")],
+                [B(_mc("btn_auto", "⚔️ حمله خودکار"), callback_data="auto:menu")],
+                [B(_mc("btn_help", "📚 راهنما"), callback_data="help:menu")],
+            ]
+            keys = [
+                ["btn_bank", "btn_prop"], ["btn_worker", "btn_casino"],
+                ["btn_mission", "btn_transfer"], ["btn_kabareh", "btn_lb"],
+                ["btn_bm", "btn_shop"], ["btn_auto"], ["btn_help"],
+            ]
+            return M([[_style_menu_button(btn, key) for btn, key in zip(row, row_keys)]
+                      for row, row_keys in zip(rows, keys)])
 
         _utils.build_main_menu_kb = build_main_menu_kb
         _utils.MAIN_MENU_KB = build_main_menu_kb()
@@ -2095,16 +2131,6 @@ def patch_bot_ui():
     if hasattr(db, "transfer_coins") and not getattr(db.transfer_coins, "_zar", False):
         _orig_transfer = db.transfer_coins
         db.transfer_coins = _transfer_guarded
-    global _orig_admin_get_user, _orig_admin_ensure_user, _orig_admin_deduct_balance
-    if hasattr(db, "get_user") and not getattr(db.get_user, "_zar_admin", False):
-        _orig_admin_get_user = db.get_user
-        db.get_user = _get_user_with_admin_wallet
-    if hasattr(db, "ensure_user") and not getattr(db.ensure_user, "_zar_admin", False):
-        _orig_admin_ensure_user = db.ensure_user
-        db.ensure_user = _ensure_user_with_admin_wallet
-    if hasattr(db, "deduct_balance") and not getattr(db.deduct_balance, "_zar_admin", False):
-        _orig_admin_deduct_balance = db.deduct_balance
-        db.deduct_balance = _deduct_with_admin_wallet
     if hasattr(db, "bank_deposit") and not getattr(db.bank_deposit, "_zar", False):
         _orig_bank_deposit = db.bank_deposit
         db.bank_deposit = _bank_deposit_wrapped
@@ -2125,6 +2151,7 @@ def patch_bot_ui():
         db.daily_payout = _daily_payout_vip
     if _utils and not getattr(getattr(_utils, "verify_membership", None), "_zar", False):
         _utils.verify_membership = verify_membership_owned
+    _install_admin_wallet_hooks()
     t = getattr(config, "HELP_TEXT", "") or ""
     if t and "کازینو (مینی‌اپ)" not in t:
         block = ("🎰 کازینو (مینی‌اپ) : از منوی اصلی روی «🎰 کازینو» بزن\n"
@@ -2172,33 +2199,50 @@ async def _h_casino_text(update, context):
             raise _stop()
     # فقط در چت خصوصی دکمه‌ی ورود مستقیم با توکن شخصی (برای پروکسی‌ها) نمایش داده می‌شود
     uid = update.effective_user.id if (msg and msg.chat.type == "private" and update.effective_user) else None
-    await msg.reply_text(casino_text(), parse_mode="HTML",
-                         reply_markup=casino.miniapp_keyboard(back=False, user_id=uid, private=uid is not None))
+    await db.ensure_user(update.effective_user)
+    await _send_casino_entry(msg, context, uid)
     raise _stop()
 
 
-async def _h_casino_open(update, context):
-    """اگر لینک کوتاه BotFather تنظیم نشده، دکمه گروه لینک امن را در پیوی می‌فرستد."""
+async def _send_casino_entry(msg, context, user_id=None):
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    if msg.chat.type != "private":
+        username = context.bot.username
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("ورود به کازینو در چت خصوصی", url=f"https://t.me/{username}?start=casino")]])
+        await msg.reply_text("برای ورود امن به کازینو، دکمه زیر را در چت خصوصی ربات باز کن.", reply_markup=kb)
+        return
+    if not casino.miniapp_connection()["miniapp_url"]:
+        await msg.reply_text("آدرس مینی‌اپ هنوز تنظیم نشده است؛ مدیر باید دامنه جدید را در WEBAPP_PUBLIC_URL قرار دهد.")
+        return
+    message = await msg.reply_text(casino_text(), parse_mode="HTML",
+                                    reply_markup=casino.miniapp_keyboard(back=False, user_id=user_id))
+    if _utils and user_id:
+        _utils.remember_owner(message, user_id)
+
+
+async def _h_open_casino(update, context):
     q = update.callback_query
-    uid = q.from_user.id
+    if not q:
+        return
     if _not_owner(q):
-        await _utils.safe_answer(q, "این منو برای شما نیست؛ /menu را بفرست.", show_alert=True)
+        await _utils.safe_answer(q, "این منو برای شما نیست؛ /menu را خودت بفرست.", show_alert=True)
         raise _stop()
     if _utils and not await _utils.verify_membership(update, context):
         raise _stop()
-    if q.message and q.message.chat.type == "private":
-        await _utils.safe_answer(q)
-        m = await _utils.safe_edit(q, casino_text(), casino.miniapp_keyboard(user_id=uid, private=True))
-        if m:
-            _utils.remember_owner(m, uid)
-    else:
-        try:
-            m = await context.bot.send_message(uid, casino_text(), parse_mode="HTML",
-                                               reply_markup=casino.miniapp_keyboard(back=False, user_id=uid, private=True))
-            _utils.remember_owner(m, uid)
-            await _utils.safe_answer(q, "لینک کازینو به پیوی‌ات فرستاده شد.", show_alert=True)
-        except Exception:
-            await _utils.safe_answer(q, "اول ربات را در پیوی /start کن، بعد کازینو را باز کن.", show_alert=True)
+    await db.ensure_user(q.from_user)
+    await _utils.safe_answer(q)
+    if q.message:
+        await _send_casino_entry(q.message, context, q.from_user.id)
+    raise _stop()
+
+
+async def _h_start_casino(update, context):
+    if not context.args or context.args[0].lower() != "casino":
+        return
+    if _utils and not await _utils.verify_membership(update, context):
+        raise _stop()
+    await db.ensure_user(update.effective_user)
+    await _send_casino_entry(update.effective_message, context, update.effective_user.id)
     raise _stop()
 
 
@@ -2209,8 +2253,7 @@ async def _h_legacy_cb(update, context):
     if owner and q.data in ("game:menu", "game:casino") and _utils:
         await _utils.safe_answer(q)
         pv_uid = uid if (q.message and q.message.chat.type == "private") else None
-        m = await _utils.safe_edit(q, casino_text(), casino.miniapp_keyboard(
-            user_id=pv_uid, private=pv_uid is not None))
+        m = await _utils.safe_edit(q, casino_text(), casino.miniapp_keyboard(user_id=pv_uid))
         if m:
             _utils.remember_owner(m, uid)
     else:
@@ -2549,7 +2592,7 @@ async def _hitler_pick_weapon(uid: int, incoming_proj: str, incoming_dmg: float)
         cheapest = min(suitable, key=lambda k: int(items[k].get("price", 0)))
         if need_launcher:
             cost += int(items[cheapest].get("price", 0))
-        if cost > 0 and await _balance(uid) >= cost:
+        if cost > 0 and await _wallet_can_pay(uid, cost):
             if need_ammo:
                 if await _hitler_buy(uid, incoming_proj):
                     counts[incoming_proj] = counts.get(incoming_proj, 0) + 1
@@ -2760,12 +2803,15 @@ def setup_bot(app):
                               TypeHandler, filters)
     patch_bot_ui()
     app.add_handler(TypeHandler(Update, _h_bot_gate), group=-100)  # حالت خاموشی/بن → ربات جواب نمی‌دهد
-    app.add_handler(CallbackQueryHandler(_h_casino_open, pattern=r"^casino:open$"), group=-2)
+    app.add_handler(CommandHandler("start", _h_start_casino, filters=filters.ChatType.PRIVATE), group=-7)
+    app.add_handler(CallbackQueryHandler(_h_open_casino, pattern=r"^casino:open$"), group=-4)
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"^\s*کیف\s+پول\s+زربات\s*$"),
+                                   _h_wallet_status), group=-6)
     app.add_handler(CallbackQueryHandler(_h_check_membership, pattern=r"^check_membership$"), group=-2)
     app.add_handler(CallbackQueryHandler(_h_lb_cb, pattern=r"^lb:"), group=-2)
     app.add_handler(CommandHandler("start", _h_start_shop, filters=filters.ChatType.PRIVATE), group=-2)
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"^\s*هدیه\s*زر(\s+\S+)?\s*$"), _h_gift), group=-2)
-    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"^\s*(کازینو\s*زربات|زر\s*بازی)\s*$"),
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"^\s*(کازینو\s*(?:زربات|زر)|زر\s*بازی)\s*$"),
                                    _h_casino_text), group=-2)
     app.add_handler(CallbackQueryHandler(_h_help_cb, pattern=r"^help:(menu|p:\d+)$"), group=-2)
     app.add_handler(CallbackQueryHandler(_h_shop_cb, pattern=r"^shop:"), group=-2)
@@ -2794,10 +2840,6 @@ def setup_bot(app):
         if old_init:
             await old_init(application)
         try:
-            await _load_bot_state()
-        except Exception:
-            logger.exception("خواندن وضعیت خاموشی ربات ناموفق؛ برای ایمنی خاموش می‌ماند")
-        try:
             await start_webapp()
         except Exception:
             logger.exception("start_webapp ناموفق")
@@ -2808,7 +2850,6 @@ def setup_bot(app):
             logger.exception("ساخت جداول جدید / بارگذاری بن‌ها ناموفق")
         try:
             await _load_admins()
-            await _sync_admin_money_safe()
             await _load_vips()
             await _load_bank_locks()
             await _load_controls_and_design()
@@ -2819,7 +2860,6 @@ def setup_bot(app):
             await _load_warehouse_damage()
         except Exception:
             logger.exception("بارگذاری ادمین/VIP/تنظیمات ناموفق")
-        await _sync_telegram_menu(application.bot)
 
     async def _post_shutdown(application):
         try:
@@ -3056,12 +3096,13 @@ async def _h_help_cb(update, context):
 # ═══════════ فروشگاه: خرید کوین و لول ═══════════
 # ═══════════════════════════════════════════════
 def _env_admin_ids() -> set:
-    """مالک (OWNER_ID) + آیدی‌های SHOP_ADMIN_IDS — از تنظیمات سرور می‌آیند و از پنل قابل حذف نیستند"""
-    ids = {int(getattr(config, "OWNER_ID", 0) or 0)}
-    for x in (os.getenv("SHOP_ADMIN_IDS") or "").split(","):
-        if x.strip().isdigit():
-            ids.add(int(x.strip()))
-    ids.discard(0)
+    """Normalize configured numeric IDs, including Persian digits and comma-separated lists."""
+    owner = _wallet_uid(os.getenv("OWNER_ID") or getattr(config, "OWNER_ID", 0))
+    ids = {owner} if owner > 0 else set()
+    for name in ("SHOP_ADMIN_IDS", "ADMIN_IDS"):
+        value = os.getenv(name) or getattr(config, name, "")
+        values = value if isinstance(value, (list, tuple, set)) else re.split(r"[,،;\s]+", str(value))
+        ids.update(uid for uid in (_wallet_uid(v) for v in values) if uid > 0)
     return ids
 
 
@@ -3076,15 +3117,204 @@ async def _get_setting(k: str, default: str = "") -> str:
     return (r["v"] if r else "") or default
 
 
-async def _load_bot_state():
-    """خاموشی بعد از ری‌استارت Railway نیز از دیتابیس بازیابی می‌شود."""
-    global _bot_off
-    _bot_off = (await _get_setting("bot_off", "0")) == "1"
-
-
 async def _set_setting(k: str, v: str):
     await _ensure_tables()
     await _exec("INSERT INTO zar_settings (k, v) VALUES (%s,%s) ON DUPLICATE KEY UPDATE v=VALUES(v)", (k, v))
+
+
+def _bot_paused():
+    return _bot_off or _maintenance_transition
+
+
+def _maintenance_message():
+    return _ctrl_text("bot_off_msg", _runtime_message or MAINTENANCE_MESSAGE)[:1000]
+
+
+async def _load_bot_runtime(force=False):
+    global _bot_off, _bot_runtime_loaded, _runtime_message, _runtime_changed_at, _bot_runtime_checked
+    if _bot_runtime_loaded and not force and time.monotonic() - _bot_runtime_checked < 2:
+        return
+    async with _bot_runtime_lock:
+        if _bot_runtime_loaded and not force and time.monotonic() - _bot_runtime_checked < 2:
+            return
+        text = await _get_setting("bot_runtime", "")
+        if text:
+            raw = json.loads(text)
+            if not isinstance(raw, dict) or not isinstance(raw.get("off"), bool):
+                raise RuntimeError("Invalid persisted bot state")
+            off = raw["off"]
+        else:
+            raw = {}
+            off = (await _get_setting("bot_off", "0")).strip().lower() in ("1", "true")
+        _bot_off = off
+        _runtime_message = str(raw.get("message") or MAINTENANCE_MESSAGE).strip()[:1000] or MAINTENANCE_MESSAGE
+        _runtime_changed_at = int(raw.get("updated_at") or 0)
+        _bot_runtime_loaded = True
+        _bot_runtime_checked = time.monotonic()
+
+
+async def _pause_open_games():
+    counts = {"queued": 0, "games": 0, "solo": 0}
+    async with _matchmaking_lock:
+        for uid in list(_waiting):
+            entry = await _queue_remove(uid)
+            if entry:
+                await db.add_balance(uid, int(entry["bet"]))
+                counts["queued"] += 1
+    for game in list(_active_games.values()):
+        async with game.lock:
+            if not game.finished:
+                await _settle(game, None, MAINTENANCE_MESSAGE + " مبلغ ورودی برگشت داده شد.")
+                counts["games"] += 1
+    for uid in list(_solo_sessions):
+        async with _ulock(uid):
+            session = _solo_sessions.pop(uid, None)
+            if session and not session.get("finished"):
+                await db.add_balance(uid, int(session.get("bet") or 0))
+                session["finished"] = True
+                counts["solo"] += 1
+    return counts
+
+
+async def _set_bot_runtime(off: bool | None, message=None):
+    global _bot_off, _bot_runtime_loaded, _runtime_message, _runtime_changed_at, _maintenance_transition, _bot_runtime_checked
+    await _load_bot_runtime()
+    async with _bot_runtime_lock:
+        _maintenance_transition = True
+        previous = _bot_off
+        desired = previous if off is None else off
+        msg = str(message if message is not None else _maintenance_message()).strip()[:1000] or MAINTENANCE_MESSAGE
+        changed_at = int(time.time())
+        texts = dict(_controls.get("texts") or {})
+        texts["bot_off_msg"] = msg
+        controls = dict(_controls, texts=texts)
+        async def save(cur):
+            nonlocal desired
+            await cur.execute("SELECT v FROM zar_settings WHERE k=%s FOR UPDATE", ("bot_runtime",))
+            stored = await cur.fetchone()
+            if off is None and stored:
+                persisted = _loads(stored["v"])
+                if isinstance(persisted.get("off"), bool):
+                    desired = persisted["off"]
+            for key, value in (("bot_runtime", {"off": desired, "message": msg, "updated_at": changed_at}),
+                               ("bot_controls", controls)):
+                await cur.execute("INSERT INTO zar_settings (k,v) VALUES (%s,%s) ON DUPLICATE KEY UPDATE v=VALUES(v)",
+                                  (key, json.dumps(value, ensure_ascii=False)))
+        try:
+            await _tx(save)
+            _bot_off, _bot_runtime_loaded = desired, True
+            _runtime_message, _runtime_changed_at = msg, changed_at
+            _bot_runtime_checked = time.monotonic()
+            _controls["texts"] = texts
+            counts = {"queued": 0, "games": 0, "solo": 0}
+            if desired and not previous:
+                try:
+                    counts = await _pause_open_games()
+                except Exception:
+                    logger.exception("Some open sessions could not be refunded during maintenance")
+            return counts
+        finally:
+            _maintenance_transition = False
+
+
+async def _send_maintenance_notice(update):
+    message = _maintenance_message()
+    try:
+        if update.pre_checkout_query:
+            await update.pre_checkout_query.answer(ok=False, error_message=message[:200])
+        elif update.callback_query:
+            await update.callback_query.answer(message[:190], show_alert=True)
+        elif update.effective_message and update.edited_message is None:
+            msg = update.effective_message
+            text = (msg.text or "").strip()
+            private = bool(update.effective_chat and update.effective_chat.type == "private")
+            relevant = private or bool(re.fullmatch(r"(?:زربات|/start(?:@\w+)?(?:\s+.*)?|/menu(?:@\w+)?|کیف\s+پول\s+زربات)", text)) or _detect_section(update) is not None
+            if relevant:
+                await msg.reply_text(message)
+    except Exception:
+        logger.exception("Cannot deliver maintenance notice")
+
+
+async def _sync_telegram_menu(force=False):
+    if _bot_app is None:
+        return False
+    from telegram import MenuButtonWebApp, WebAppInfo
+    bot = _bot_app.bot
+    try:
+        current = await asyncio.wait_for(bot.get_chat_menu_button(), timeout=6)
+        current_url = getattr(getattr(current, "web_app", None), "url", "") or ""
+        if not casino.miniapp_connection()["miniapp_url"]:
+            casino.set_menu_public_fallback(current_url)
+        url = casino.miniapp_connection()["miniapp_url"]
+        _menu_sync_state["menu_url"] = current_url
+        if not url:
+            _menu_sync_state["error"] = "آدرس عمومی مینی‌اپ تنظیم نشده است."
+            return False
+        if force or current_url != url:
+            saved = await asyncio.wait_for(bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Menu", web_app=WebAppInfo(url=url))), timeout=6)
+            if saved is not True:
+                raise RuntimeError("Telegram did not confirm the menu change")
+        _menu_sync_state.update(url=url, menu_url=url, updated_at=int(time.time()), error="")
+        if force:
+            _private_menu_sync.clear()
+        return True
+    except Exception:
+        _menu_sync_state["error"] = "همگام‌سازی Menu با تلگرام انجام نشد؛ اتصال ربات به تلگرام را بررسی کن."
+        logger.exception("Cannot synchronise Telegram menu URL")
+        return False
+
+
+async def _sync_private_menu(update, context):
+    chat = update.effective_chat
+    if not chat or chat.type != "private":
+        return
+    url = casino.miniapp_connection()["miniapp_url"]
+    cached = _private_menu_sync.get(chat.id)
+    if not url or (cached and cached[0] == url and time.monotonic() - cached[1] < 21600):
+        return
+    from telegram import MenuButtonWebApp, WebAppInfo
+    if chat.id not in _private_menu_sync and len(_private_menu_sync) >= 10000:
+        _private_menu_sync.pop(next(iter(_private_menu_sync)))
+    _private_menu_sync[chat.id] = (url, time.monotonic())
+    try:
+        saved = await asyncio.wait_for(context.bot.set_chat_menu_button(chat_id=chat.id,
+            menu_button=MenuButtonWebApp(text="Menu", web_app=WebAppInfo(url=url))), timeout=4)
+        if saved is not True:
+            raise RuntimeError("Telegram did not confirm the private menu change")
+        _private_menu_sync[chat.id] = (url, time.monotonic())
+    except Exception:
+        _private_menu_sync[chat.id] = (url, time.monotonic() - 21600 + 30)
+        logger.warning("Could not refresh the private Menu button for user %s", chat.id)
+
+
+@_admin
+async def admin_connections_get(request, body):
+    await _load_bot_runtime(force=True)
+    return _json({"ok": True, "connection": casino.miniapp_connection(), "menu": dict(_menu_sync_state),
+                  "off": _bot_off, "message": _maintenance_message(), "updated_at": _runtime_changed_at,
+                  "botfather_link": str(getattr(config, "WEBAPP_DEEP_LINK", "") or "")})
+
+
+@_admin
+async def admin_connections_sync(request, body):
+    ok = await _sync_telegram_menu(force=True)
+    if not ok:
+        return _err(_menu_sync_state["error"] or "اپلیکیشن ربات هنوز آماده نیست.", 503)
+    return _json({"ok": True, "connection": casino.miniapp_connection(), "menu": dict(_menu_sync_state)})
+
+
+@_admin
+async def admin_runtime_save(request, body):
+    await _load_bot_runtime()
+    await _set_bot_runtime(None, body.get("message", MAINTENANCE_MESSAGE))
+    return _json({"ok": True, "off": _bot_off, "message": _maintenance_message()})
+
+
+@_admin
+async def admin_runtime_preview(request, body):
+    await _load_bot_runtime(force=True)
+    return _json({"ok": True, "off": _bot_off, "state_changed": False,
+                  "reply": _maintenance_message() if _bot_paused() else "به دنیای زرکوین خوش آمدی. از منوی زیر انتخاب کن."})
 
 
 def _clean_rewards(raw) -> tuple:
@@ -3561,7 +3791,7 @@ def _detect_section(update) -> str | None:
             return "zar"
         if re.match(r"^\s*هدیه\s*زر(\s+\S+)?\s*$", t):
             return "gifts"
-        if re.match(r"^\s*(کازینو\s*زربات|زر\s*بازی)\s*$", t):
+        if re.match(r"^\s*(کازینو\s*(?:زربات|زر)|زر\s*بازی)\s*$", t):
             return "casino"
         if t in _cmd_map():
             return "blackmarket"
@@ -3576,30 +3806,38 @@ def _detect_section(update) -> str | None:
 
 async def _h_bot_gate(update, context):
     """اولین هندلر: حالت خاموشی کل بات، خاموشی بخش‌ها و کاربران بن‌شده"""
+    chat = update.effective_chat
+    _bot_chat_type.set(chat.type if chat else None)
+    if _db_busy:
+        await _send_maintenance_notice(update)
+        raise _stop()
+    if _maintenance_transition:
+        message = update.effective_message
+        if message and message.successful_payment:
+            return
+        await _send_maintenance_notice(update)
+        raise _stop()
+    try:
+        text = (update.effective_message.text or "").strip() if update.effective_message else ""
+        force = update.callback_query is not None or update.pre_checkout_query is not None or bool(
+            re.match(r"^(?:زربات$|/start(?:@\w+)?(?:\s|$)|/menu(?:@\w+)?(?:\s|$)|کازینو\s*(?:زربات|زر)$)", text))
+        await _load_bot_runtime(force=force)
+    except Exception:
+        logger.exception("Cannot load persisted maintenance state")
+        await _send_maintenance_notice(update)
+        raise _stop()
+    if _bot_paused():
+        if chat and chat.type == "private":
+            _spawn(_sync_private_menu(update, context))
+        message = update.effective_message
+        if message and message.successful_payment:
+            return  # Finish previously accepted payments; never accept a new checkout while paused.
+        await _send_maintenance_notice(update)
+        raise _stop()
     u = update.effective_user
     if not u:
         return
-    chat = update.effective_chat
-    private = bool(chat and chat.type == "private")
-    _menu_private_chat.set(private)
-    if private and u.id not in _menu_synced_chats and casino.public_webapp_url():
-        _menu_synced_chats.add(u.id)
-        _spawn(_sync_telegram_menu(context.bot, chat_id=u.id))
-    is_adm = u.id in _owner_ids()
-    msg = update.effective_message
-    text = msg.text.strip() if msg and msg.text else ""
-    if _bot_off and (not is_adm or text == "زربات"):
-        off_msg = _ctrl_text("bot_off_msg", "🤖 ربات در حال بروزرسانی است. لطفاً کمی بعد دوباره تلاش کن.")
-        try:
-            if update.pre_checkout_query:
-                await update.pre_checkout_query.answer(ok=False, error_message=off_msg[:190])
-            elif update.callback_query:
-                await update.callback_query.answer(off_msg[:190], show_alert=True)
-            elif msg and (private or text == "زربات" or text.startswith("/")):
-                await msg.reply_text(off_msg)
-        except Exception:
-            logger.exception("ارسال پیام حالت بروزرسانی ناموفق بود")
-        raise _stop()
+    is_adm = await _wallet_is_unlimited(u.id)
     if u.id in _banned:
         pass
     else:
@@ -3615,6 +3853,8 @@ async def _h_bot_gate(update, context):
                 except Exception:
                     pass
                 raise _stop()
+        if chat and chat.type == "private":
+            _spawn(_sync_private_menu(update, context))
         return
     try:
         if update.pre_checkout_query:
@@ -3663,12 +3903,14 @@ async def _load_admins():
     _admins.clear()
     _admins.update(int(r["user_id"]) for r in rows)
     logger.info(f"🛡 {len(_admins)} ادمین (افزوده‌شده از پنل) بارگذاری شد")
+    await _sync_admin_money_safe()
 
 
 @_admin
 async def admin_admins_list(request, body):
+    await _refresh_wallet_roles(force=True)
     await _ensure_tables()
-    owner = int(getattr(config, "OWNER_ID", 0) or 0)
+    owner = _wallet_uid(os.getenv("OWNER_ID") or getattr(config, "OWNER_ID", 0))
     fixed = sorted(_env_admin_ids(), key=lambda x: (x != owner, x))
     names = {}
     if fixed:
@@ -3688,6 +3930,10 @@ async def admin_admins_list(request, body):
             continue
         out.append({"user_id": uid, "name": r["first_name"] or "", "username": r["username"] or "", "role": "panel",
                     "note": r["note"] or "", "added_at": float(r["added_at"]), "removable": True})
+    for entry in out:
+        entry["balance_unlimited"] = await _wallet_is_unlimited(entry["user_id"])
+        entry["balance_display"] = "∞" if entry["balance_unlimited"] else None
+        entry["wallet_policy_version"] = WALLET_POLICY_VERSION
     return _json({"ok": True, "admins": out})
 
 
@@ -3787,6 +4033,7 @@ def _clean_hex(v, default: str) -> str:
 
 
 async def _load_controls_and_design():
+    await _load_bot_runtime()
     await _ensure_tables()
     raw_c = _loads(await _get_setting("bot_controls", "{}"))
     _controls["disabled_games"] = [k for k in (raw_c.get("disabled_games") or []) if k in GAMES]
@@ -3799,14 +4046,10 @@ async def _load_controls_and_design():
     raw_mc = _loads(await _get_setting("menu_colors", "{}"))
     valid_keys = {k for k, _ in MENU_BUTTONS}
     _menu_colors.clear()
-    for key, value in raw_mc.items():
-        if not isinstance(value, str):
-            continue
-        style = _OLD_MENU_COLORS.get(value, value)
-        if key in valid_keys and style in MENU_COLORS and style:
-            _menu_colors[key] = style
-    if _utils and hasattr(_utils, "build_main_menu_kb"):
-        _utils.MAIN_MENU_KB = _utils.build_main_menu_kb()
+    old_styles = {"🔴": "danger", "🟢": "success", "🔵": "primary"}
+    _menu_colors.update({k: old_styles.get(v, v) for k, v in raw_mc.items()
+                         if k in valid_keys and isinstance(v, str)
+                         and old_styles.get(v, v) in MENU_COLORS and v})
 
 
 # ═══════════ آیتم‌ها و قیمت‌های بازی (قابل ویرایش از پنل) ═══════════
@@ -4211,16 +4454,14 @@ async def admin_gamesettings_save(request, body):
 
 @_admin
 async def admin_bot_toggle(request, body):
-    """خاموش/روشن کردن بات از پنل مدیریت"""
-    global _bot_off
-    new_off = body["off"] if isinstance(body.get("off"), bool) else not _bot_off
-    # اول ذخیره کن تا خطای دیتابیس وضعیت ربات و پنل را ناسازگار نکند.
-    await _set_setting("bot_off", "1" if new_off else "0")
-    _bot_off = new_off
+    """Only an explicit, authenticated panel action may change the persisted bot state."""
+    if not isinstance(body.get("off"), bool):
+        return _err("وضعیت باید صریحاً با off=true یا off=false ارسال شود.")
+    counts = await _set_bot_runtime(body["off"], body.get("message"))
     logger.warning(f"🤖 بات {'🔴 خاموش' if _bot_off else '🟢 روشن'} شد (از پنل مدیریت)")
     for admin_id in _owner_ids():
-        await _notify(admin_id, f"🤖 وضعیت ربات تغییر کرد:\n{'🔴 <b>خاموش</b> — ربات به جز ادمین‌ها جواب نمی‌دهد' if _bot_off else '🟢 <b>روشن</b>'}")
-    return _json({"ok": True, "off": _bot_off})
+        _spawn(_notify(admin_id, "وضعیت ربات از پنل تغییر کرد:\n" + (_esc(_maintenance_message()) if _bot_off else "ربات فعال شد.")))
+    return _json({"ok": True, "off": _bot_off, "message": _maintenance_message(), "closed": counts})
 
 
 @_admin
@@ -4377,7 +4618,8 @@ async def _h_start_shop(update, context):
 
 # ═══════════ سرور ═══════════
 _CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org https://cdn.jsdelivr.net; "
-        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' data: https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+        "font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; "
         "img-src 'self' data: https:; connect-src 'self'")
 
 
@@ -4412,8 +4654,7 @@ async def handle_index(request):
 
 
 async def handle_health(request):
-    return _json({"ok": True, "redis": _redis_on(), "games": len(_active_games),
-                  "queue": len(_waiting), "public_url": casino.public_webapp_url(), "bot_off": _bot_off})
+    return _json({"ok": True, "redis": _redis_on(), "games": len(_active_games), "queue": len(_waiting)})
 
 
 def create_app() -> web.Application:
@@ -4434,6 +4675,10 @@ def create_app() -> web.Application:
         "shop/reject": admin_shop_reject, "shop/settings": admin_shop_settings,
         "ban": admin_ban, "unban": admin_unban, "bot/toggle": admin_bot_toggle,
         "admins/list": admin_admins_list, "admins/add": admin_admins_add, "admins/remove": admin_admins_remove,
+        "wallet/status": admin_wallet_status, "wallet/check": admin_wallet_check,
+        "connections/get": admin_connections_get, "connections/sync": admin_connections_sync,
+        "runtime/save": admin_runtime_save,
+        "runtime/preview": admin_runtime_preview,
         "vip/list": admin_vip_list, "vip/set": admin_vip_set, "vip/remove": admin_vip_remove,
         "controls/get": admin_controls_get, "controls/save": admin_controls_save,
         "design/get": admin_design_get, "design/save": admin_design_save,
@@ -4467,12 +4712,13 @@ _sweeper_task: asyncio.Task | None = None
 
 
 def _find_tg_app():
-    """پیدا کردن Application تلگرام از فریم‌های فراخوانی (برای ثبت خودکار هندلرها)"""
+    """Only accept a real Telegram Application; this module has a permissive __getattr__."""
     import sys
+    from telegram.ext import Application
     frame = sys._getframe(1)
     while frame is not None:
-        for v in frame.f_locals.values():
-            if v is not None and hasattr(v, "add_handler") and hasattr(v, "handlers") and hasattr(v, "bot"):
+        for v in tuple(frame.f_locals.values()):
+            if isinstance(v, Application):
                 return v
         frame = frame.f_back
     return None
@@ -4480,19 +4726,25 @@ def _find_tg_app():
 
 async def start_webapp(*args, **kwargs):
     global _runner, _sweeper_task
+    _install_admin_wallet_hooks()
+    await _sync_admin_money_safe()
+    await _load_bot_runtime()
     if _runner is not None:
         return _runner
     # ثبت خودکار هندلرهای ربات (انبار، بانک، فروشگاه و...) اگر bot.py خودش setup_bot را صدا نزده باشد
     try:
-        tg_app = _find_tg_app()
+        from telegram.ext import Application
+        explicit = kwargs.get("tg_app", kwargs.get("app"))
+        tg_app = explicit if isinstance(explicit, Application) else next(
+            (value for value in args if isinstance(value, Application)), None)
+        if tg_app is None:
+            tg_app = _bot_app if isinstance(_bot_app, Application) else _find_tg_app()
         if tg_app is not None and id(tg_app) not in _setup_apps:
             logger.info("🤖 setup_bot به‌صورت خودکار روی Application ربات اعمال شد")
             setup_bot(tg_app)
             await _ensure_tables()
-            await _load_bot_state()
             await _load_bans()
             await _load_admins()
-            await _sync_admin_money_safe()
             await _load_vips()
             await _load_bank_locks()
             await _load_controls_and_design()
@@ -4521,6 +4773,8 @@ async def start_webapp(*args, **kwargs):
         return None
     _runner = runner
     _sweeper_task = asyncio.create_task(_sweeper())
+    if _bot_app is not None:
+        _spawn(_sync_telegram_menu())
     if ADMIN_PASSWORD == "admin":
         logger.warning("⚠️ رمز پنل مدیریت پیش‌فرض (admin) است — متغیر ADMIN_PASSWORD را تنظیم کن!")
     logger.info(f"🎲 مینی‌اپ و پنل مدیریت روی پورت {port} اجرا شد (Redis: {'✅' if _redis_on() else '❌'})")
@@ -5118,6 +5372,10 @@ async def _h_buy_timed_text(update, context):
     action = str((_utils.user_states.get(uid) or {}).get("action", ""))
     if not action.startswith("buy_timed:"):
         return
+    text = msg.text.strip()
+    if text in ("زربات", "زر", "زر بازی", "لغو") or re.fullmatch(r"کازینو\s*(?:زربات|زر)", text) or text in _cmd_map():
+        _utils.user_states.pop(uid, None)
+        return  # A navigation command must not be mistaken for a number of subscription hours.
     key = action.split(":", 1)[1]
     item = _bm_items().get(key, {})
     started = float((_utils.user_states.get(uid) or {}).get("t") or 0)
@@ -5406,53 +5664,51 @@ async def _say(msg, context, text: str):
 
 
 # ─── «حذف برای عموم و افزودن به فروشگاه» ───
-async def _move_item_to_shop(key: str, price_toman: int, price_stars: int = 0,
-                             purge: bool = False, description: str = "") -> dict:
-    """بستن خرید عمومی و ساخت محصول در یک تراکنش؛ دارایی قبلی فقط با تأیید جداگانه حذف می‌شود."""
+async def _move_item_to_shop(key: str, price_toman: int, price_stars: int = 0, purge: bool = False,
+                             description: str | None = None) -> dict:
+    """Move an item and create its product in a single transaction."""
     await _ensure_tables()
-    price_toman = int(price_toman or 0)
-    price_stars = int(price_stars or 0)
-    if price_toman < 0 or not 0 <= price_stars <= 100_000 or (price_toman == 0 and price_stars == 0):
-        raise ValueError("قیمت فروشگاه را به تومان یا استارز وارد کن")
+    price_toman = max(0, int(price_toman or 0))
+    price_stars = max(0, min(100_000, int(price_stars or 0)))
+    if not price_toman and not price_stars:
+        raise ValueError("قیمت فروشگاه را وارد کن")
     if price_toman > 10 ** 15:
-        raise ValueError("قیمت بیش از حد مجاز است")
-    description = (description or "").strip()[:500] or (
-        "آیتم ویژه؛ پس از تأیید خرید به انبار اضافه می‌شود و قابل استفاده است.")
+        raise ValueError("قیمت فروشگاه بیش از سقف مجاز است.")
+    desc = (str(description).strip()[:500] if description is not None else
+            "آیتم ویژه؛ پس از تأیید سفارش به انبار خریدار اضافه می‌شود.")
+    rewards = {"items": {key: 1}}
 
-    async def save(cur):
+    async def move(cur):
         await cur.execute("SELECT category, data FROM game_items WHERE item_key=%s FOR UPDATE", (key,))
         row = await cur.fetchone()
-        try:
-            item = json.loads(row["data"]) if row else None
-        except (TypeError, ValueError):
-            item = None
-        if not isinstance(item, dict) or row["category"] not in ("item", "auto"):
-            raise ValueError("این آیتم در بازار سیاه پیدا نشد")
-        if item.get("type") == "timed":
-            raise ValueError("محصول ساعتی را از بخش محصولات فروشگاه اضافه کن")
-        item["market"] = False
-        title = f"{item.get('emoji', '')} {item.get('name', key)}".strip()[:64]
-        rewards = {"items": {key: 1}}
-        await cur.execute("SELECT id, rewards FROM shop_products FOR UPDATE")
+        d = _loads(row["data"]) if row else {}
+        if not row or not d or row["category"] in ("property", "worker"):
+            raise ValueError("این آیتم در بازار سیاه پیدا نشد.")
+        if d.get("type") == "timed":
+            raise ValueError("محصول ساعتی را از فرم محصولات فروشگاه اضافه کن.")
+        d["market"] = False
+        title = f"{d.get('emoji', '')} {d.get('name', key)}".strip()[:64]
+        await cur.execute("SELECT id, rewards FROM shop_products")
         products = await cur.fetchall()
-        pid = next((int(p["id"]) for p in products if _loads(p["rewards"]) == rewards), None)
-        await cur.execute("UPDATE game_items SET data=%s, active=1 WHERE item_key=%s",
-                          (json.dumps(item, ensure_ascii=False), key))
-        if pid is None:
+        pid = next((int(p["id"]) for p in products if _loads(p["rewards"]) == rewards), 0)
+        if pid:
+            await cur.execute(
+                "UPDATE shop_products SET title=%s, description=%s, price_toman=%s, price_stars=%s, active=1 WHERE id=%s",
+                (title, desc, price_toman, price_stars, pid))
+        else:
             await cur.execute(
                 "INSERT INTO shop_products (title, description, rewards, price_toman, price_stars, active, sort, created_at) "
                 "VALUES (%s,%s,%s,%s,%s,1,0,%s)",
-                (title, description, json.dumps(rewards, ensure_ascii=False), price_toman, price_stars, time.time()))
-        else:
-            await cur.execute("UPDATE shop_products SET title=%s, description=%s, price_toman=%s, price_stars=%s, active=1 "
-                              "WHERE id=%s", (title, description, price_toman, price_stars, pid))
+                (title, desc, json.dumps(rewards, ensure_ascii=False), price_toman, price_stars, time.time()))
+        await cur.execute("UPDATE game_items SET data=%s, active=1 WHERE item_key=%s",
+                          (json.dumps(d, ensure_ascii=False), key))
         removed = 0
         if purge:
             await cur.execute("DELETE FROM inventory WHERE item_key=%s", (key,))
             removed = cur.rowcount
-        return item, {"removed": int(removed), "updated": pid is not None, "title": title}
+        return {"removed": int(removed), "updated": bool(pid), "title": title}, d
 
-    item, result = await _tx(save)
+    result, item = await _tx(move)
     config.BLACKMARKET_ITEMS[key] = item
     return result
 
@@ -5492,9 +5748,8 @@ async def admin_gameitems_toshop(request, body):
     key = str(body.get("key") or "").strip()
     try:
         res = await _move_item_to_shop(key, _to_int(body.get("price_toman"), 0) or 0,
-                                       _to_int(body.get("price_stars"), 0) or 0,
-                                       purge=body.get("purge") is True,
-                                       description=str(body.get("description") or ""))
+                                       _to_int(body.get("price_stars"), 0) or 0, purge=bool(body.get("purge")),
+                                       description=body.get("description"))
     except ValueError as e:
         return _err(str(e))
     logger.warning(f"🛒 آیتم {key} برای عموم بسته و به فروشگاه اضافه شد: {res}")
@@ -5657,7 +5912,7 @@ async def _hitler_pick_weapon(uid: int, incoming_proj: str, incoming_dmg: float)
                 else:
                     ok = False
             cost = sum(int(items[k].get("price", 0) or 0) for k in buy)
-            if ok and buy and cost > 0 and await _balance(uid) >= cost:
+            if ok and buy and cost > 0 and await _wallet_can_pay(uid, cost):
                 for k in buy:
                     if await _hitler_buy(uid, k):
                         counts[k] = counts.get(k, 0) + 1
@@ -5775,8 +6030,8 @@ _fmt_plain = _fmt
 def _fmt(n) -> str:
     """عدد با جداکننده؛ موجودی ادمین‌ها «♾ بی‌نهایت» نمایش داده می‌شود"""
     try:
-        if int(n) >= ADMIN_INF_SHOW:
-            return "♾ بی‌نهایت"
+        if int(n) == ADMIN_INF:
+            return "∞"
     except (TypeError, ValueError):
         pass
     return _fmt_plain(n)
@@ -5787,8 +6042,8 @@ if _utils is not None and hasattr(_utils, "fmt") and not getattr(_utils.fmt, "_z
 
     def _utils_fmt(amount):
         try:
-            if int(amount) >= ADMIN_INF_SHOW:
-                return "♾ بی‌نهایت"
+            if int(amount) == ADMIN_INF:
+                return "∞"
         except (TypeError, ValueError):
             pass
         return _utils_fmt_plain(amount)
@@ -5798,36 +6053,28 @@ if _utils is not None and hasattr(_utils, "fmt") and not getattr(_utils.fmt, "_z
 
 
 async def _sync_admin_money():
-    """کیف پول ادمین‌ها همیشه «بی‌نهایت» می‌ماند؛ موجودی واقعی ذخیره و با برداشته شدنِ ادمینی برگردانده می‌شود"""
+    """Restore legacy fake balances once; unlimited credit is now a permission, not stored money."""
     global _admin_wallet_ready
     if getattr(db, "db_pool", None) is None:
         return
-    if not _admin_wallet_ready:
+    await _refresh_wallet_roles(force=True)
+    async with _wallet_migration_lock:
+        if _admin_wallet_ready:
+            return
         await _exec("CREATE TABLE IF NOT EXISTS admin_wallets (user_id BIGINT PRIMARY KEY, saved_balance BIGINT NOT NULL, "
                     "saved_at DOUBLE NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+        async def restore(cur):
+            await cur.execute("SELECT user_id, saved_balance FROM admin_wallets FOR UPDATE")
+            rows = await cur.fetchall()
+            for row in rows:
+                await cur.execute(
+                    "UPDATE users SET balance=%s WHERE user_id=%s AND balance >= %s",
+                    (int(row["saved_balance"]), int(row["user_id"]), ADMIN_INF_SHOW))
+            await cur.execute("DELETE FROM admin_wallets")
+            return [int(row["user_id"]) for row in rows]
+        for uid in await _tx(restore):
+            _invalidate(uid)
         _admin_wallet_ready = True
-    admins = set(_owner_ids())
-    rows = await _fetch("SELECT user_id, saved_balance FROM admin_wallets")
-    saved = {int(r["user_id"]): int(r["saved_balance"]) for r in rows}
-    for uid in set(saved) - admins:                # دیگر ادمین نیست → موجودی واقعی‌اش برمی‌گردد
-        await _exec("UPDATE users SET balance=%s WHERE user_id=%s", (saved[uid], uid))
-        await _exec("DELETE FROM admin_wallets WHERE user_id=%s", (uid,))
-        _invalidate(uid)
-    live = []
-    for uid in admins:
-        if uid not in saved:                       # ادمین جدید → اول موجودی واقعی‌اش ذخیره می‌شود
-            u = await _fetch("SELECT balance FROM users WHERE user_id=%s", (uid,), one=True)
-            if not u:
-                continue                           # هنوز ربات را استارت نکرده
-            bal = int(u["balance"] or 0)
-            await _exec("INSERT IGNORE INTO admin_wallets (user_id, saved_balance, saved_at) VALUES (%s,%s,%s)",
-                        (uid, bal if bal < ADMIN_INF_SHOW else 0, time.time()))
-        live.append(uid)
-    if live:
-        ph = ",".join(["%s"] * len(live))
-        if await _exec(f"UPDATE users SET balance=%s WHERE user_id IN ({ph}) AND balance<>%s", (ADMIN_INF, *live, ADMIN_INF)):
-            for uid in live:
-                _invalidate(uid)
 
 
 async def _sync_admin_money_safe():
@@ -5837,51 +6084,335 @@ async def _sync_admin_money_safe():
         logger.exception("همگام‌سازی موجودی ادمین‌ها ناموفق بود")
 
 
-_orig_admin_get_user = None
-_orig_admin_ensure_user = None
-_orig_admin_deduct_balance = None
+WALLET_POLICY_VERSION = 3
+_wallet_roles_checked = 0.0
+_wallet_role_lock = asyncio.Lock()
+_wallet_migration_lock = asyncio.Lock()
+_MAX_SQL_COINS = (2 ** 63) - 1
 
 
-async def _get_user_with_admin_wallet(user_id):
-    row = await _orig_admin_get_user(user_id)
-    if row and int(user_id) in _owner_ids() and int(row.get("balance", 0)) < ADMIN_INF_SHOW:
-        await _sync_admin_money_safe()
-        return await _orig_admin_get_user(user_id) or row
-    return row
+def _wallet_uid(value) -> int:
+    try:
+        return int(str(getattr(value, "id", value)).translate(_FA_DIGITS).strip())
+    except (TypeError, ValueError):
+        return 0
 
 
-_get_user_with_admin_wallet._zar_admin = True
+async def _refresh_wallet_roles(force=False):
+    global _wallet_roles_checked
+    if getattr(db, "db_pool", None) is None:
+        return
+    if not force and _wallet_roles_checked and time.monotonic() - _wallet_roles_checked < 5:
+        return
+    async with _wallet_role_lock:
+        if not force and _wallet_roles_checked and time.monotonic() - _wallet_roles_checked < 5:
+            return
+        await _ensure_tables()
+        rows = await _fetch("SELECT user_id FROM bot_admins")
+        _admins.clear()
+        _admins.update(int(row["user_id"]) for row in rows)
+        _wallet_roles_checked = time.monotonic()
 
 
-async def _ensure_user_with_admin_wallet(user):
-    row = await _orig_admin_ensure_user(user)
-    if int(user.id) in _owner_ids() and int(row.get("balance", 0)) < ADMIN_INF_SHOW:
-        await _sync_admin_money_safe()
-        return await db.get_user(int(user.id)) or row
-    return row
+async def _wallet_is_unlimited(user_id) -> bool:
+    uid = _wallet_uid(user_id)
+    if uid <= 0 or uid in _banned:
+        return False
+    if uid in _env_admin_ids():
+        return True
+    try:
+        await _refresh_wallet_roles()
+    except Exception:
+        logger.exception("Cannot verify panel admin wallet permissions")
+        return False
+    return uid in _admins
 
 
-_ensure_user_with_admin_wallet._zar_admin = True
+async def _wallet_can_pay(user_id, amount) -> bool:
+    if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+        return False
+    if await _wallet_is_unlimited(user_id):
+        return True
+    return await _balance(_wallet_uid(user_id)) >= amount
 
 
-async def _deduct_with_admin_wallet(user_id, amount):
-    # قبل از خرید ادمین، موجودی مصنوعی را در صورت نیاز پر کن؛ بدهیِ بازیکنان عادی تغییر نمی‌کند.
-    if int(user_id) in _owner_ids() and await _balance(int(user_id)) < ADMIN_INF_SHOW:
-        await _sync_admin_money_safe()
-    return await _orig_admin_deduct_balance(user_id, amount)
+async def _wallet_buy_asset(user_id, *args, **kwargs):
+    kind = args[0] if args else kwargs.get("asset_type")
+    key = args[1] if len(args) > 1 else kwargs.get("asset_key", kwargs.get("key"))
+    store = config.PROPERTIES if kind == "property" else config.WORKERS if kind == "worker" else {}
+    item = store.get(key)
+    if not item:
+        return "invalid"
+    async def buy(cur):
+        await cur.execute("SELECT user_id FROM users WHERE user_id=%s FOR UPDATE", (int(user_id),))
+        if not await cur.fetchone():
+            return "invalid"
+        await cur.execute("SELECT COUNT(*) AS c FROM assets WHERE user_id=%s AND asset_type=%s AND asset_key=%s",
+                          (int(user_id), kind, key))
+        if int((await cur.fetchone())["c"]) >= int(getattr(config, "MAX_PER_KEY", 5)):
+            return "limit"
+        await cur.execute(
+            "INSERT INTO assets (user_id, asset_type, asset_key, purchase_price, daily_income, purchased_at) "
+            "VALUES (%s,%s,%s,%s,%s,%s)",
+            (int(user_id), kind, key, int(item["price"]), int(item["income"]), _now_iso()))
+        return "ok"
+    result = await _tx(buy)
+    _invalidate(int(user_id))
+    return result
 
 
-_deduct_with_admin_wallet._zar_admin = True
+async def _wallet_buy_inventory(user_id, *args, **kwargs):
+    key = args[0] if args else kwargs.get("item_key")
+    item = _bm_items().get(key)
+    if not item or item.get("type") not in ("launcher", "projectile", "defense"):
+        return "invalid"
+    if item.get("market") is False:
+        return "shop_only"
+    cap = await _item_cap_for(int(user_id), key)
+    async def buy(cur):
+        await cur.execute("SELECT user_id FROM users WHERE user_id=%s FOR UPDATE", (int(user_id),))
+        if not await cur.fetchone():
+            return "invalid"
+        await cur.execute("SELECT COUNT(*) AS c FROM inventory WHERE user_id=%s AND item_key=%s", (int(user_id), key))
+        if cap and int((await cur.fetchone())["c"]) >= cap:
+            return "limit"
+        await cur.execute("INSERT INTO inventory (user_id, item_key, purchased_at) VALUES (%s,%s,%s)",
+                          (int(user_id), key, _now_iso()))
+        return "ok"
+    result = await _tx(buy)
+    _invalidate(int(user_id))
+    return result
+
+
+async def _wallet_unlock_kabareh(user_id, *args, **kwargs):
+    async def unlock(cur):
+        await cur.execute("SELECT user_id FROM users WHERE user_id=%s FOR UPDATE", (int(user_id),))
+        if not await cur.fetchone():
+            return False
+        await cur.execute("UPDATE users SET kabareh_unlocked=1 WHERE user_id=%s", (int(user_id),))
+        return True
+    result = await _tx(unlock)
+    _invalidate(int(user_id))
+    return result
+
+
+async def _wallet_bank_deposit(user_id, amount, *args, **kwargs):
+    if not isinstance(amount, int) or isinstance(amount, bool) or not 0 < amount <= _MAX_SQL_COINS:
+        return False
+    await _ensure_tables()
+    unlock_at = time.time() + BANK_LOCK_SECS
+    async def deposit(cur):
+        await cur.execute("SELECT bank_balance FROM users WHERE user_id=%s FOR UPDATE", (int(user_id),))
+        row = await cur.fetchone()
+        if not row or int(row["bank_balance"] or 0) > _MAX_SQL_COINS - amount:
+            return False
+        await cur.execute("UPDATE users SET bank_balance=bank_balance+%s WHERE user_id=%s", (amount, int(user_id)))
+        await cur.execute("INSERT INTO bank_locks (user_id, unlock_at) VALUES (%s,%s) "
+                          "ON DUPLICATE KEY UPDATE unlock_at=VALUES(unlock_at)", (int(user_id), unlock_at))
+        return True
+    result = await _tx(deposit)
+    if result:
+        _bank_unlock[int(user_id)] = unlock_at
+        _invalidate(int(user_id))
+    return result
+
+
+async def _wallet_admin_transfer(sender_id, recipient_id, amount, fee=0):
+    if (not isinstance(amount, int) or isinstance(amount, bool) or not 0 < amount <= _MAX_SQL_COINS
+            or int(sender_id) == int(recipient_id) or int(recipient_id) in _banned):
+        return False
+    async def transfer(cur):
+        await cur.execute("SELECT balance FROM users WHERE user_id=%s FOR UPDATE", (int(recipient_id),))
+        row = await cur.fetchone()
+        if not row or int(row["balance"] or 0) > _MAX_SQL_COINS - amount:
+            return False
+        await cur.execute("UPDATE users SET balance=balance+%s WHERE user_id=%s", (amount, int(recipient_id)))
+        return True
+    result = await _tx(transfer)
+    _invalidate(int(recipient_id))
+    return result
+
+
+def _install_admin_wallet_hooks():
+    """Install once on import too: permissions do not depend on the web runner or sweeper."""
+    from functools import wraps
+    if _utils is not None:
+        _utils.fmt = _fmt
+
+    def current(name):
+        fn = getattr(db, name, None)
+        if getattr(fn, "_zar_wallet_version", None) == WALLET_POLICY_VERSION:
+            return None
+        # Keep existing bank-lock and transfer-ban wrappers if they already delegate to this policy.
+        delegates = {"bank_deposit": (_bank_deposit_wrapped, _orig_bank_deposit),
+                     "transfer_coins": (_transfer_guarded, _orig_transfer)}
+        if name in delegates:
+            outer, inner = delegates[name]
+            if fn is outer and getattr(inner, "_zar_wallet_version", None) == WALLET_POLICY_VERSION:
+                outer._zar_wallet_version = WALLET_POLICY_VERSION
+                return None
+        while (getattr(fn, "_zar_wallet", False) and hasattr(fn, "__wrapped__")
+               and getattr(fn, "_zar_wallet_version", None) != WALLET_POLICY_VERSION):
+            fn = fn.__wrapped__
+        return fn
+
+    def mark(fn):
+        fn._zar_wallet = True
+        fn._zar_wallet_version = WALLET_POLICY_VERSION
+        return fn
+
+    for name in ("get_user", "ensure_user"):
+        original = current(name)
+        if original is None:
+            continue
+        def reader(fn):
+            @wraps(fn)
+            async def wrapped(*args, **kwargs):
+                row = await fn(*args, **kwargs)
+                if not row:
+                    return row
+                row = dict(row)
+                unlimited = await _wallet_is_unlimited(row.get("user_id"))
+                row["balance_unlimited"] = row["unlimited_balance"] = unlimited
+                row["balance_display"] = "∞" if unlimited else _fmt_plain(row.get("balance", 0))
+                if unlimited:
+                    row["balance"] = ADMIN_INF  # Legacy menu checks require an integer; this is never stored.
+                return row
+            return mark(wrapped)
+        setattr(db, name, reader(original))
+
+    original = current("deduct_balance")
+    if original is not None:
+        def debit(fn):
+            @wraps(fn)
+            async def wrapped(user_id, amount, *args, **kwargs):
+                if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+                    return False
+                if await _wallet_is_unlimited(user_id):
+                    return True
+                return await fn(user_id, amount, *args, **kwargs)
+            return mark(wrapped)
+        db.deduct_balance = debit(original)
+
+    original = current("add_balance")
+    if original is not None:
+        def credit(fn):
+            @wraps(fn)
+            async def wrapped(user_id, amount, *args, **kwargs):
+                if await _wallet_is_unlimited(user_id):
+                    return None
+                return await fn(user_id, amount, *args, **kwargs)
+            return mark(wrapped)
+        db.add_balance = credit(original)
+
+    implementations = {"buy_asset": _wallet_buy_asset, "buy_inventory_item": _wallet_buy_inventory,
+                       "unlock_kabareh": _wallet_unlock_kabareh, "bank_deposit": _wallet_bank_deposit}
+    for name, implementation in implementations.items():
+        original = current(name)
+        if original is None:
+            continue
+        def purchase(fn, admin_fn):
+            @wraps(fn)
+            async def wrapped(user_id, *args, **kwargs):
+                if await _wallet_is_unlimited(user_id):
+                    return await admin_fn(user_id, *args, **kwargs)
+                return await fn(user_id, *args, **kwargs)
+            return mark(wrapped)
+        setattr(db, name, purchase(original, implementation))
+
+    original = current("transfer_coins")
+    if original is not None:
+        def transfer(fn):
+            @wraps(fn)
+            async def wrapped(sender_id, recipient_id, amount, fee=0):
+                if int(sender_id) in _banned or int(recipient_id) in _banned:
+                    return False
+                if await _wallet_is_unlimited(sender_id):
+                    return await _wallet_admin_transfer(sender_id, recipient_id, amount, fee)
+                return await fn(sender_id, recipient_id, amount, fee)
+            return mark(wrapped)
+        db.transfer_coins = transfer(original)
 
 
 async def _sweep_admin_money(now: float = 0.0):
-    """هر ۲۰ ثانیه: کیف پول ادمین‌ها دوباره روی «بی‌نهایت» تنظیم می‌شود"""
+    """Refresh permissions periodically, without injecting money into the database."""
     global _last_admin_sync
     now = now or time.time()
     if _db_busy or now - _last_admin_sync < 20:    # وسط وارد کردن دیتابیس، چیزی دست نمی‌خورد
         return
     _last_admin_sync = now
     await _sync_admin_money_safe()
+
+
+def _wallet_hook_status():
+    names = ("get_user", "ensure_user", "deduct_balance", "add_balance", "buy_asset",
+             "buy_inventory_item", "unlock_kabareh", "bank_deposit", "transfer_coins")
+    return {name: getattr(getattr(db, name, None), "_zar_wallet_version", None) == WALLET_POLICY_VERSION
+            for name in names}
+
+
+def _wallet_role_source(user_id):
+    uid = _wallet_uid(user_id)
+    owner = _wallet_uid(os.getenv("OWNER_ID") or getattr(config, "OWNER_ID", 0))
+    if uid == owner and uid > 0:
+        return "owner"
+    if uid in _env_admin_ids():
+        return "server"
+    return "panel" if uid in _admins else "user"
+
+
+@_admin
+async def admin_wallet_status(request, body):
+    await _refresh_wallet_roles(force=True)
+    hooks = _wallet_hook_status()
+    return _json({
+        "ok": True, "version": WALLET_POLICY_VERSION, "ready": all(hooks.values()), "hooks": hooks,
+        "owner_id": _wallet_uid(os.getenv("OWNER_ID") or getattr(config, "OWNER_ID", 0)),
+        "admin_ids": sorted(_owner_ids()), "periodic_refill": False,
+        "updated_at": int(time.time()),
+    })
+
+
+@_admin
+async def admin_wallet_check(request, body):
+    uid = _wallet_uid(body.get("user_id"))
+    amount = _to_int(body.get("amount"), 0)
+    if uid <= 0 or not amount or not 0 < amount <= 10 ** 30:
+        return _err("آیدی کاربر و مبلغ مثبت معتبر وارد کن.")
+    await _refresh_wallet_roles(force=True)
+    row = await _fetch("SELECT balance FROM users WHERE user_id=%s", (uid,), one=True)
+    if not row:
+        return _err("کاربر باید ابتدا ربات را استارت کند.", 404)
+    unlimited = await _wallet_is_unlimited(uid)
+    hooks = _wallet_hook_status()
+    allowed = await _wallet_can_pay(uid, amount)
+    return _json({
+        "ok": True, "user_id": uid, "role": _wallet_role_source(uid), "version": WALLET_POLICY_VERSION,
+        "balance_unlimited": unlimited, "balance_display": "∞" if unlimited else _fmt_plain(row["balance"] or 0),
+        "amount_display": _fmt_plain(amount), "can_pay": allowed and all(hooks.values()),
+        "hooks_ready": all(hooks.values()), "balance_changed": False,
+        "scope": "credit_check_only",
+    })
+
+
+async def _h_wallet_status(update, context):
+    if _utils and not await _utils.verify_membership(update, context):
+        raise _stop()
+    user = update.effective_user
+    if not user or not update.effective_message:
+        raise _stop()
+    await db.ensure_user(user)
+    unlimited = await _wallet_is_unlimited(user.id)
+    ready = all(_wallet_hook_status().values())
+    balance = "∞" if unlimited else _fmt_plain(await _balance(user.id))
+    status = "اعتبار نامحدود فعال است." if unlimited and ready else "این حساب در فهرست مالک یا ادمین‌ها نیست."
+    if unlimited and not ready:
+        status = "حساب ادمین است، اما همه مسیرهای کیف پول بارگذاری نشده‌اند؛ وضعیت پنل را بررسی کن."
+    await update.effective_message.reply_text(
+        f"<b>وضعیت کیف پول زربات</b>\n\nآیدی شما: <code>{int(user.id)}</code>\n"
+        f"موجودی: <b>{balance}</b>\n{status}\nنسخه سیاست کیف پول: {WALLET_POLICY_VERSION}",
+        parse_mode="HTML")
+    raise _stop()
 
 
 _leaderboard_text_base = _leaderboard_text
@@ -6168,7 +6699,11 @@ async def admin_db_import(request: web.Request):
         try:
             if raw[:2] == b"\x1f\x8b":
                 import gzip
-                raw = gzip.decompress(raw)
+                import io
+                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as archive:
+                    raw = archive.read(DB_IMPORT_MAX + 1)
+            if len(raw) > DB_IMPORT_MAX:
+                return _err("فایل بازشده از سقف مجاز بزرگ‌تر است.", 413)
             text = raw.decode("utf-8-sig")
         except Exception:
             return _err("فایل قابل خواندن نیست (باید فایل SQL با کدگذاری UTF-8 یا نسخه‌ی gz آن باشد)")
@@ -6203,4 +6738,13 @@ async def admin_db_import(request: web.Request):
         return _err(f"خطای سرور: {e}", 500)
     finally:
         _bot_off = prev_off
-        _db_busy = False
+        try:
+            await _set_bot_runtime(prev_off)
+        except Exception:
+            logger.exception("Cannot persist the bot state after database import")
+        finally:
+            _db_busy = False
+
+
+# Install at module import as well: the Telegram bot must not depend on web startup succeeding.
+_install_admin_wallet_hooks()
