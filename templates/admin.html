@@ -331,6 +331,10 @@ a{color:var(--gold)}
       </div>
       <div id="gi-links"></div>
       <p class="muted" id="gi-cmd-note" style="margin-top:8px">⚠️ دستور شلیک نباید تکراری باشد. هر وقت آن را عوض یا اضافه کنی، همان لحظه در ربات فعال می‌شود (بدون ری‌استارت و بدون دست زدن به <code>bot.py</code>).</p>
+      <div id="gi-command-tools" class="row" style="margin-top:10px" hidden>
+        <button class="btn ghost sm" type="button" onclick="checkAttackCommand()">🎯 بررسی دستور شلیک در سرور</button>
+        <span id="gi-command-result" role="status" aria-live="polite" class="muted"></span>
+      </div>
       <div class="row" style="margin-top:12px">
         <button class="btn gold" style="flex:1" onclick="saveGameItem()">💾 ذخیره آیتم</button>
         <button class="btn ghost hidden" id="gi-cancel" onclick="resetGameItemForm()">انصراف از ویرایش</button>
@@ -478,7 +482,7 @@ async function loadStats() {
 /* ── کاربران ── */
 async function toggleBot() {
   const off = $('#bot-state').className.includes('ok');
-  if (off && !confirm('حالت بروزرسانی فعال شود؟\nربات برای همه، حتی ادمین‌ها، پیام بروزرسانی نمایش می‌دهد و فقط از پنل دوباره فعال می‌شود.')) return;
+  if (off && !confirm('حالت بروزرسانی فعال شود؟\nکاربران عادی پیام بروزرسانی دریافت می‌کنند؛ مالک و ادمین‌های ثبت‌شده همچنان می‌توانند از ربات و مینی‌اپ استفاده کنند.')) return;
   try { const d = await api('bot/toggle', { off }); toast(d.off ? '🔴 بات خاموش شد' : '🟢 بات روشن شد', 'ok'); loadStats(); }
   catch (e) { toast(e.message, 'err'); }
 }
@@ -928,6 +932,7 @@ function syncGameItemForm() {
   show('#gi-defagainst-wrap', isItem && t === 'defense');
   show('#gi-command-wrap', isItem && t === 'projectile');
   show('#gi-cmd-note', isItem && t === 'projectile');
+  $('#gi-command-tools').hidden = !(isItem && t === 'projectile');
   const pl = $('#gi-price').closest('label'); if (pl) pl.childNodes[0].textContent = isAuto ? 'قیمت هر ساعت' : 'قیمت';
   $('#gi-key-in').disabled = !!$('#gi-key').value;
 }
@@ -979,9 +984,30 @@ async function saveGameItem() {
   }
   try {
     await api('gameitems/save', { category: GAME_CAT, key, data });
-    toast('✅ آیتم ذخیره شد', 'ok');
+    if (GAME_CAT === 'item' && data.type === 'projectile') {
+      try {
+        const verified = await api('gameitems/command', { key });
+        toast(verified.ready ? '✅ دستور «' + verified.command + '» فعال شد؛ ' + verified.launchers.length + ' وسیله شلیک متصل است.' : '⚠️ ' + verified.message, verified.ready ? 'ok' : 'err');
+      } catch (e) {
+        toast('آیتم ذخیره شد، ولی بررسی لحظه‌ای دستور انجام نشد: ' + e.message, 'err');
+      }
+    } else {
+      toast('✅ آیتم ذخیره شد', 'ok');
+    }
     resetGameItemForm(); loadGameItems();
   } catch (e) { toast(e.message, 'err'); }
+}
+async function checkAttackCommand(key) {
+  key = key || ($('#gi-key').value || '').trim();
+  if (!key) { toast('ابتدا آیتم مهمات را ذخیره کن، بعد دستورش را بررسی کن.', 'err'); return; }
+  const label = $('#gi-command-result');
+  if (label) label.textContent = 'در حال بررسی...';
+  try {
+    const result = await api('gameitems/command', { key });
+    const text = result.ready ? '✅ «' + result.command + '» آماده شلیک است (' + result.launchers.length + ' وسیله)' : '⚠️ ' + result.message;
+    if (label) label.textContent = text;
+    toast(text, result.ready ? 'ok' : 'err');
+  } catch (e) { if (label) label.textContent = '❌ بررسی ناموفق بود'; toast(e.message, 'err'); }
 }
 async function deleteGameItem(key) {
   if (!confirm('آیتم «' + key + '» از همه‌جا حذف شود؟\nاز فروشگاه، کدهای هدیه و دارایی کاربران هم پاک می‌شود و قابل برگشت نیست.')) return;
