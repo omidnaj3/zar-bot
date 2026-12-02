@@ -508,7 +508,7 @@ async function loadStats() {
 /* ── کاربران ── */
 async function toggleBot() {
   const off = $('#bot-state').className.includes('ok');
-  if (off && !confirm('⚠️ بات خاموش شود؟\nتا وقتی دوباره روشنش نکنی، ربات به هیچ کاربری (به جز ادمین‌ها) جواب نمی‌دهد.')) return;
+  if (off && !confirm('⚠️ بات خاموش شود؟\nتا وقتی از همین پنل روشنش نکنی، دستور «زربات» پیام «ربات در حال بروزرسانی است» می‌دهد. این وضعیت بعد از ری‌استارت هم حفظ می‌شود.')) return;
   try { const d = await api('bot/toggle', { off }); toast(d.off ? '🔴 بات خاموش شد' : '🟢 بات روشن شد', 'ok'); loadStats(); }
   catch (e) { toast(e.message, 'err'); }
 }
