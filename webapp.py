@@ -26,6 +26,7 @@ import re
 import secrets
 import time
 import urllib.parse
+import unicodedata
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -429,7 +430,7 @@ def _track(uid: int, game_key: str, solo: bool, won: bool, bet: int = 0):
 
 async def _take_bet(uid: int, game_key: str, bet) -> str | None:
     await _load_bot_runtime(force=True)
-    if _bot_paused():
+    if _bot_paused() and not await _wallet_is_unlimited(uid):
         return _maintenance_message()
     if _section_disabled("casino") and uid not in _owner_ids():
         return _ctrl_text("section_off", "⛔ کازینو موقتاً توسط مدیریت غیرفعال شده است.")
@@ -446,7 +447,7 @@ async def _take_bet(uid: int, game_key: str, bet) -> str | None:
         return f"حداکثر شرط {_fmt(g['max_bet'])} است"
     if not await db.deduct_balance(uid, bet):
         return "موجودی کافی نیست"
-    if _bot_paused():
+    if _bot_paused() and not await _wallet_is_unlimited(uid):
         await db.add_balance(uid, bet)
         return _maintenance_message()
     return None
@@ -987,23 +988,23 @@ def _auth(handler):
     async def wrapper(request: web.Request):
         if _db_busy:
             return _err(_maintenance_message(), 503, "maintenance")
-        if _maintenance_transition:
-            return _err(_maintenance_message(), 503, "maintenance")
         try:
             await _load_bot_runtime()
         except Exception:
             logger.exception("Cannot read persisted bot state")
             return _err(MAINTENANCE_MESSAGE, 503, "maintenance")
-        allowed_while_paused = {"api_me", "api_balance", "api_match_cancel", "api_match_status",
-                                "api_game_state", "api_game_leave", "api_solo_state"}
-        if _bot_paused() and handler.__name__ not in allowed_while_paused:
-            return _err(_maintenance_message(), 503, "maintenance")
         user = await _get_user_for_request(request)
         if not user:
             return _err("احراز هویت ناموفق بود — مینی‌اپ را از داخل ربات باز کن", 401, "auth")
         if user.get("_banned"):
             return _err("🚫 شما از ربات محروم شده‌اید", 403, "banned")
         try:
+            blocked = _bot_paused() and not await _wallet_is_unlimited(user["user_id"])
+            # Users may still view/cancel old sessions to recover their escrowed bet.
+            allowed_while_paused = {"api_me", "api_balance", "api_match_cancel", "api_match_status",
+                                    "api_game_state", "api_game_leave", "api_solo_state"}
+            if blocked and handler.__name__ not in allowed_while_paused:
+                return _err(_maintenance_message(), 503, "maintenance")
             resp = await handler(request, user)
             if resp.content_type == "application/json" and resp.body:
                 payload = json.loads(resp.body)
@@ -1011,7 +1012,7 @@ def _auth(handler):
                     unlimited = await _wallet_is_unlimited(user["user_id"])
                     payload["balance_unlimited"] = unlimited
                     payload["wallet_policy_version"] = WALLET_POLICY_VERSION
-                    payload["maintenance"] = _bot_paused()
+                    payload["maintenance"] = blocked
                     payload["maintenance_message"] = _maintenance_message()
                     if isinstance(payload.get("user"), dict):
                         payload["user"]["balance_unlimited"] = unlimited
@@ -1379,8 +1380,8 @@ async def api_me(request, user):
     async with _matchmaking_lock:
         refunded = await _reclaim_orphan(uid)
     g = _active_game_of(uid)
-    is_adm = uid in _owner_ids()
-    casino_off = _bot_paused() or (_section_disabled("casino") and not is_adm)
+    is_adm = await _wallet_is_unlimited(uid)
+    casino_off = (_bot_paused() or _section_disabled("casino")) and not is_adm
     enabled_games = [dict(key=k, **v) for k, v in GAMES.items() if is_adm or not _game_disabled(k)]
     return _json({
         "ok": True,
@@ -2485,8 +2486,58 @@ async def _h_bank_cb(update, context):
     raise _stop()
 
 
+def _normalise_attack_command(value) -> str:
+    """Accept Persian/Arabic keyboard variants without changing which projectile is selected."""
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _cmd_map() -> dict:
-    return {v["command"]: k for k, v in _bm_items().items() if v.get("type") == "projectile" and v.get("command")}
+    return {_normalise_attack_command(v["command"]): k for k, v in _bm_items().items()
+            if v.get("type") == "projectile" and v.get("command")}
+
+
+_attack_catalog_checked = 0.0
+_attack_catalog_revision = None
+_attack_catalog_lock = asyncio.Lock()
+
+
+async def _publish_attack_catalog_change():
+    global _attack_catalog_revision, _attack_catalog_checked
+    revision = secrets.token_hex(12)
+    await _set_setting("attack_catalog_revision", revision)
+    _attack_catalog_revision = revision
+    _attack_catalog_checked = time.monotonic()
+
+
+async def _maybe_refresh_attack_catalog():
+    """Other Railway workers observe changes saved by the panel without re-registering handlers."""
+    global _attack_catalog_revision, _attack_catalog_checked
+    if _db_busy or time.monotonic() - _attack_catalog_checked < 4:
+        return
+    async with _attack_catalog_lock:
+        if time.monotonic() - _attack_catalog_checked < 4:
+            return
+        if getattr(db, "db_pool", None) is None:
+            return
+        await _ensure_tables()
+        row = await _fetch("SELECT v FROM zar_settings WHERE k=%s", ("attack_catalog_revision",), one=True)
+        revision = row["v"] if row else ""
+        if revision != _attack_catalog_revision:
+            rows = await _fetch("SELECT item_key, data FROM game_items WHERE category IN ('item','auto') AND active=1")
+            items = {}
+            for record in rows:
+                try:
+                    value = json.loads(record["data"])
+                    if isinstance(value, dict):
+                        items[record["item_key"]] = value
+                except (TypeError, ValueError):
+                    logger.warning("Invalid blackmarket catalog item: %s", record["item_key"])
+            config.BLACKMARKET_ITEMS.clear()
+            config.BLACKMARKET_ITEMS.update(items)
+            _attack_catalog_revision = revision
+        _attack_catalog_checked = time.monotonic()
 
 
 async def _h_attack_pre(update, context):
@@ -3157,16 +3208,22 @@ async def _pause_open_games():
     counts = {"queued": 0, "games": 0, "solo": 0}
     async with _matchmaking_lock:
         for uid in list(_waiting):
+            if await _wallet_is_unlimited(uid):
+                continue
             entry = await _queue_remove(uid)
             if entry:
                 await db.add_balance(uid, int(entry["bet"]))
                 counts["queued"] += 1
     for game in list(_active_games.values()):
+        if all([await _wallet_is_unlimited(uid) for uid in game.uids()]):
+            continue
         async with game.lock:
             if not game.finished:
                 await _settle(game, None, MAINTENANCE_MESSAGE + " مبلغ ورودی برگشت داده شد.")
                 counts["games"] += 1
     for uid in list(_solo_sessions):
+        if await _wallet_is_unlimited(uid):
+            continue
         async with _ulock(uid):
             session = _solo_sessions.pop(uid, None)
             if session and not session.get("finished"):
@@ -3793,7 +3850,7 @@ def _detect_section(update) -> str | None:
             return "gifts"
         if re.match(r"^\s*(کازینو\s*(?:زربات|زر)|زر\s*بازی)\s*$", t):
             return "casino"
-        if t in _cmd_map():
+        if _normalise_attack_command(t) in _cmd_map():
             return "blackmarket"
         if _utils and update.effective_user:
             st = (_utils.user_states.get(update.effective_user.id) or {}).get("action", "")
@@ -3815,8 +3872,9 @@ async def _h_bot_gate(update, context):
         message = update.effective_message
         if message and message.successful_payment:
             return
-        await _send_maintenance_notice(update)
-        raise _stop()
+        if not update.effective_user or not await _wallet_is_unlimited(update.effective_user.id):
+            await _send_maintenance_notice(update)
+            raise _stop()
     try:
         text = (update.effective_message.text or "").strip() if update.effective_message else ""
         force = update.callback_query is not None or update.pre_checkout_query is not None or bool(
@@ -3826,7 +3884,11 @@ async def _h_bot_gate(update, context):
         logger.exception("Cannot load persisted maintenance state")
         await _send_maintenance_notice(update)
         raise _stop()
-    if _bot_paused():
+    u = update.effective_user
+    if not u:
+        return
+    is_adm = await _wallet_is_unlimited(u.id)
+    if _bot_paused() and not is_adm:
         if chat and chat.type == "private":
             _spawn(_sync_private_menu(update, context))
         message = update.effective_message
@@ -3834,10 +3896,6 @@ async def _h_bot_gate(update, context):
             return  # Finish previously accepted payments; never accept a new checkout while paused.
         await _send_maintenance_notice(update)
         raise _stop()
-    u = update.effective_user
-    if not u:
-        return
-    is_adm = await _wallet_is_unlimited(u.id)
     if u.id in _banned:
         pass
     else:
@@ -4683,6 +4741,7 @@ def create_app() -> web.Application:
         "controls/get": admin_controls_get, "controls/save": admin_controls_save,
         "design/get": admin_design_get, "design/save": admin_design_save,
         "gameitems/list": admin_gameitems_list, "gameitems/save": admin_gameitems_save,
+        "gameitems/command": admin_attack_command_check,
         "gameitems/toggle": admin_gameitems_toggle, "gameitems/delete": admin_gameitems_delete,
         "gameitems/toshop": admin_gameitems_toshop, "db/info": admin_db_info,
         "gamesettings/get": admin_gamesettings_get, "gamesettings/save": admin_gamesettings_save,
@@ -4832,6 +4891,7 @@ def __getattr__(name):
 GAME_ITEM_CATS = ("property", "worker", "item", "auto")   # auto = حمله خودکار (ساعتی)
 _LEGACY_CMDS = {"شلیک موشک کروز", "شلیک موشک بالستیک", "شلیک موشک هایپرسونیک", "مادر همه بمب ها", "بمب هسته ای",
                 "کمی بکنش", "پهپاد شاهد", "پهباد شاهد", "شلیک پهپاد MQ", "شلیک پهباد MQ"}
+_LEGACY_CMDS_NORMALISED = {_normalise_attack_command(value) for value in _LEGACY_CMDS}
 _TIMED_DESC = {
     "hitler": "👑 هر حمله به تو با همان سلاح به مهاجم برمی‌گردد (اگر نداشته باشی، از موجودی می‌خرد یا نزدیک‌ترین سلاحت را می‌زند)",
     "shield": f"🛡️ {int(SHIELD_DEFLECT_CHANCE * 100)}٪ حملات به تو کاملاً دفع می‌شود",
@@ -5186,15 +5246,23 @@ async def admin_gameitems_save(request, body):
                 return _err("درصد تخریب نامعتبر است")
             if dmg < 0 or dmg > 1:
                 return _err("درصد تخریب باید بین ۰ تا ۱ باشد (مثلاً 0.2 = ۲۰٪)")
-            cmd = str(data.get("command") or base.get("command") or "").strip()[:100]
+            cmd = _normalise_attack_command(data["command"] if "command" in data else base.get("command"))
+            if len(cmd) > 100:
+                return _err("دستور شلیک حداکثر ۱۰۰ نویسه باشد")
             if not cmd:
                 return _err("دستور شلیک را وارد کن (این دستور در ربات به‌صورت خودکار فعال می‌شود)")
-            if (len(cmd) < 3 or cmd.startswith("/") or cmd in _RESERVED_CMDS or cmd.startswith("هدیه زر")
+            if (len(cmd) < 3 or cmd.startswith("/") or cmd in {_normalise_attack_command(x) for x in _RESERVED_CMDS}
+                    or cmd.startswith(("هدیه زر", "انتقال زرکوین"))
                     or cmd.translate(_FA_DIGITS).replace(",", "").replace("،", "").strip().isdigit()):
                 return _err("این متن برای دستور شلیک مناسب نیست (خیلی کوتاه است، فقط عدد است یا با دستورهای اصلی ربات یکی است)")
-            for k2, v2 in _bm_items().items():
-                if k2 != key and v2.get("type") == "projectile" and v2.get("command") == cmd:
-                    return _err("این دستور شلیک قبلاً برای آیتم دیگری ثبت شده")
+            # Check inactive records too; otherwise reactivating one can silently hijack a command.
+            records = await _fetch("SELECT item_key, data FROM game_items WHERE category IN ('item','auto')")
+            for record in records:
+                if record["item_key"] == key:
+                    continue
+                other = _loads(record["data"])
+                if other.get("type") == "projectile" and _normalise_attack_command(other.get("command")) == cmd:
+                    return _err("این دستور شلیک قبلاً برای آیتم دیگری ثبت شده؛ ابتدا دستور آن آیتم را تغییر بده")
             merged.update({"damage": dmg, "command": cmd,
                            "defense_type": str(data.get("defense_type") or base.get("defense_type") or "") or None})
             merged.pop("launches", None)
@@ -5237,9 +5305,20 @@ async def admin_gameitems_save(request, body):
     if cat == "item" and merged.get("type") == "projectile":
         # مهمات جدید/ویرایش‌شده خودکار به وسیله‌های شلیکِ انتخاب‌شده وصل می‌شود تا دستورش همان لحظه کار کند
         if isinstance(data.get("launchers"), list):
-            await _link_launchers(key, [str(x) for x in data["launchers"]])
-        if not any(v.get("type") == "launcher" and key in (v.get("launches") or []) for v in _bm_items().values()):
-            return _json({"ok": True, "warn": "هیچ وسیله‌ی شلیکی برای این مهمات انتخاب نشده؛ تا وقتی انتخاب نکنی قابل شلیک نیست"})
+            try:
+                await _link_launchers(key, [str(x) for x in data["launchers"]])
+            except Exception:
+                await _publish_attack_catalog_change()
+                logger.exception("Projectile command was saved but launcher bindings failed")
+                return _err("دستور ذخیره شد ولی اتصال وسیله شلیک کامل نشد؛ دوباره وسیله‌ها را انتخاب و ذخیره کن", 500)
+    if cat in ("item", "auto"):
+        await _publish_attack_catalog_change()
+    if cat == "item" and merged.get("type") == "projectile":
+        linked = [k for k, v in _bm_items().items() if v.get("type") == "launcher" and key in (v.get("launches") or [])]
+        if not linked:
+            return _json({"ok": True, "attack_command": cmd, "ready": False,
+                          "warn": "دستور شلیک ذخیره شد، اما تا وقتی وسیله شلیک انتخاب نکنی قابل استفاده نیست"})
+        return _json({"ok": True, "attack_command": cmd, "ready": True, "launchers": linked})
     return _json({"ok": True})
 
 
@@ -5264,6 +5343,7 @@ async def admin_gameitems_delete(request, body):
         config.WORKERS.pop(key, None)
     else:
         config.BLACKMARKET_ITEMS.pop(key, None)
+        await _publish_attack_catalog_change()
     stats = {"users": 0, "shop": 0, "gifts": 0}
     if purge:
         if cat in ("property", "worker"):
@@ -5373,7 +5453,7 @@ async def _h_buy_timed_text(update, context):
     if not action.startswith("buy_timed:"):
         return
     text = msg.text.strip()
-    if text in ("زربات", "زر", "زر بازی", "لغو") or re.fullmatch(r"کازینو\s*(?:زربات|زر)", text) or text in _cmd_map():
+    if text in ("زربات", "زر", "زر بازی", "لغو") or re.fullmatch(r"کازینو\s*(?:زربات|زر)", text) or _normalise_attack_command(text) in _cmd_map():
         _utils.user_states.pop(uid, None)
         return  # A navigation command must not be mistaken for a number of subscription hours.
     key = action.split(":", 1)[1]
@@ -5509,10 +5589,14 @@ async def _h_attack_dynamic(update, context):
     msg = update.effective_message
     if not msg or not msg.text or not update.effective_user:
         return
-    text = msg.text.strip()
+    text = _normalise_attack_command(msg.text)
+    try:
+        await _maybe_refresh_attack_catalog()
+    except Exception:
+        logger.exception("Cannot refresh live projectile commands; using last known catalog")
     cmds = _cmd_map()
     if text not in cmds:
-        if text in _LEGACY_CMDS:
+        if text in _LEGACY_CMDS_NORMALISED:
             await msg.reply_text("⚠️ این دستور شلیک دیگر فعال نیست. دستور فعلی را در راهنما ببین.")
             raise _stop()
         return
@@ -5710,6 +5794,7 @@ async def _move_item_to_shop(key: str, price_toman: int, price_stars: int = 0, p
 
     result, item = await _tx(move)
     config.BLACKMARKET_ITEMS[key] = item
+    await _publish_attack_catalog_change()
     return result
 
 
@@ -5769,7 +5854,42 @@ async def admin_gameitems_toggle(request, body):
         _apply_item_to_config(row["category"], key, json.loads(row["data"]), active)
     except Exception:
         logger.exception("toggle item error")
+    if row["category"] in ("item", "auto"):
+        await _publish_attack_catalog_change()
     return _json({"ok": True, "active": active})
+
+
+@_admin
+async def admin_attack_command_check(request, body):
+    """Verify persisted projectile commands and launchers without firing a weapon."""
+    key = str(body.get("key") or "").strip()
+    if not key:
+        return _err("کلید مهمات را وارد کن")
+    await _ensure_tables()
+    record = await _fetch("SELECT data, active FROM game_items WHERE item_key=%s AND category='item'", (key,), one=True)
+    if not record:
+        return _err("این آیتم در کاتالوگ پیدا نشد", 404)
+    item = _loads(record["data"])
+    if item.get("type") != "projectile":
+        return _err("این آیتم از نوع مهمات نیست")
+    await _maybe_refresh_attack_catalog()
+    command = _normalise_attack_command(item.get("command"))
+    launchers = [k for k, v in _bm_items().items()
+                 if v.get("type") == "launcher" and key in (v.get("launches") or [])]
+    active = bool(record["active"])
+    handler_installed = bool(_bot_app and any(
+        getattr(handler, "callback", None) is _h_attack_dynamic
+        for group in _bot_app.handlers.values() for handler in group))
+    registered = active and handler_installed and _cmd_map().get(command) == key
+    ready = registered and bool(launchers)
+    return _json({"ok": True, "key": key, "command": command, "active": active,
+                  "registered": registered, "handler_installed": handler_installed,
+                  "ready": ready, "launchers": launchers,
+                  "message": "دستور فعال است و وسیله شلیک دارد" if ready else
+                             "هندلر شلیک در ربات نصب نشده است؛ لاگ setup_bot را بررسی کن" if not handler_installed else
+                             "آیتم غیرفعال است" if not active else
+                             "هیچ وسیله شلیک فعالی به این مهمات وصل نیست" if not launchers else
+                             "دستور هنوز در این نسخه همگام نشده است"})
 
 
 # ─── محصولات ساعتی: خرید، صفحه‌ی محصول و پایان زمان ───
@@ -6021,7 +6141,8 @@ def _help_pages() -> list:
 # ═══════════════════════════════════════════════════════════════════
 ADMIN_INF = 10 ** 17                  # موجودی «بی‌نهایت» ادمین‌ها (خیلی پایین‌تر از سقف BIGINT تا هیچ‌وقت سرریز نشود)
 ADMIN_INF_SHOW = 9 * 10 ** 16         # از این مقدار به بالا «♾ بی‌نهایت» نمایش داده می‌شود
-_RESERVED_CMDS = {"زر", "زربات", "زر بازی", "زربازی", "کازینو زربات", "لغو"}
+_RESERVED_CMDS = {"زر", "زربات", "زر بازی", "زربازی", "کازینو زر", "کازینو زربات",
+                  "کیف پول زربات", "لغو"}
 _admin_wallet_ready = False
 _last_admin_sync = 0.0
 _fmt_plain = _fmt
