@@ -306,6 +306,34 @@ input{font-family:inherit}
 .odisc.w{background:radial-gradient(circle at 35% 30%,#fff,#cbd5e1 70%)}
 .odisc.flip{animation:pop .4s}
 .ohint{width:30%;height:30%;border-radius:50%;background:rgba(245,196,81,.75);animation:bump 1.4s infinite}
+
+/* Gentle hierarchy: a breathing table light, a one-time lobby reveal, and a new-turn cue. */
+.hero{isolation:isolate;box-shadow:inset 0 1px 0 rgba(255,255,255,.1),0 18px 36px -24px rgba(225,29,72,.34)}
+.hero::before{inset:auto;width:290px;height:290px;left:-68px;top:-154px;border-radius:50%;
+  background:radial-gradient(circle,rgba(245,196,81,.25),rgba(225,29,72,.08) 47%,transparent 71%);
+  animation:heroLight 9s ease-in-out infinite alternate;pointer-events:none;will-change:transform}
+.hero::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+  background:linear-gradient(120deg,transparent 37%,rgba(255,255,255,.035) 50%,transparent 61%);opacity:.65}
+.hero .suits{animation:suitsFloat 7s ease-in-out infinite alternate}
+@keyframes heroLight{from{transform:translate3d(-12px,8px,0) scale(.94);opacity:.7}to{transform:translate3d(26px,23px,0) scale(1.06);opacity:1}}
+@keyframes suitsFloat{from{transform:translateY(0);opacity:.16}to{transform:translateY(6px);opacity:.3}}
+.gcard{animation:gameArrive .46s cubic-bezier(.2,.7,.28,1) both;animation-delay:calc(var(--order,0) * 48ms)}
+.gcard::after{background:radial-gradient(circle,var(--g1),transparent 70%);filter:none;opacity:.17}
+.gcard .gicon{transition:transform .22s ease,box-shadow .22s ease}
+.gcard:hover,.gcard:focus-visible{border-color:rgba(245,196,81,.36);transform:translateY(-2px)}
+.gcard:hover .gicon,.gcard:focus-visible .gicon{transform:translateY(-3px) rotate(-4deg);box-shadow:0 12px 24px -7px var(--g1)}
+.gcard:active{transform:scale(.97)}
+@keyframes gameArrive{from{opacity:0;transform:translateY(12px) scale(.98)}to{opacity:1;transform:translateY(0) scale(1)}}
+.pcard.turn-flash{animation:turnGlow .78s ease-out}
+@keyframes turnGlow{0%{box-shadow:0 0 0 0 rgba(245,196,81,.65)}45%{box-shadow:0 0 0 7px rgba(245,196,81,.18)}100%{box-shadow:0 0 0 3px rgba(245,196,81,.12)}}
+.result-pill.win{position:relative;overflow:hidden}
+.result-pill.win::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(110deg,transparent 25%,rgba(255,255,255,.25) 50%,transparent 75%);
+  transform:translateX(140%);animation:rewardSweep .7s .24s ease-out both}
+@keyframes rewardSweep{to{transform:translateX(-140%)}}
+.page-hidden .hero::before,.page-hidden .hero .suits{animation-play-state:paused}
+@media(prefers-reduced-motion:reduce){.hero::before,.hero .suits,.gcard,.pcard.turn-flash,.result-pill.win::after{animation:none!important}
+  .gcard,.gcard .gicon,.wheel-wrap svg{transition:none!important}}
 </style>
 </head>
 <body>
@@ -378,6 +406,7 @@ function getTg() { return (window.Telegram && window.Telegram.WebApp) ? window.T
 let tg = getTg();
 const $ = s => document.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const qsp = new URLSearchParams(location.search);
 const hsp = new URLSearchParams(location.hash.replace(/^#/, ''));
 const URL_TOK = qsp.get('token') || hsp.get('token') || '';
@@ -513,6 +542,7 @@ function setBalance(v) {
   balShown = to; requestAnimationFrame(step);
 }
 function confetti() {
+  if (reduceMotion) return;
   const colors = ['#f5c451', '#e11d48', '#10b981', '#38bdf8', '#fff'];
   for (let i = 0; i < 40; i++) {
     const c = document.createElement('div'); c.className = 'confetti';
@@ -621,9 +651,13 @@ function renderHome() {
     box.innerHTML = `<div class="resume"><span>${g.emoji} یک دست <b>${esc(g.name)}</b> نیمه‌تمام داری</span><button data-resume="${S.solo.type}">ادامه</button></div>`;
   } else box.innerHTML = '';
   const items = S.list.filter(g => g.type === S.tab);
-  $('#game-grid').innerHTML = items.map(g => {
+  const grid = $('#game-grid');
+  const gridKey = S.tab + ':' + JSON.stringify(items.map(g => [g.key, g.name, g.desc, g.min_bet]));
+  if (grid.dataset.key === gridKey) return; // Balance polling must not replay the reveal.
+  grid.dataset.key = gridKey;
+  grid.innerHTML = items.map((g, i) => {
     const gr = GRAD[g.key] || ['#e11d48', '#4c0519'];
-    return `<button class="gcard" data-game="${g.key}" style="--g1:${gr[0]};--g2:${gr[1]}">
+    return `<button class="gcard" data-game="${g.key}" style="--g1:${gr[0]};--g2:${gr[1]};--order:${Math.min(i,7)}">
       ${g.type === '2p' ? '<span class="badge2p">آنلاین</span>' : ''}
       <div class="gicon">${g.emoji}</div><div class="gname">${esc(g.name)}</div><div class="gdesc">${esc(g.desc)}</div>
       <div class="gmeta"><span>از ${short(g.min_bet)}</span><span>←</span></div></button>`;
@@ -726,7 +760,7 @@ async function spinWheel() {
     const base = wheelRot - (((wheelRot % 360) + 360) % 360);
     wheelRot = base + 360 * 6 + (360 - center);
     $('#wheel-svg').style.transform = `rotate(${wheelRot}deg)`;
-    await sleep(4300);
+    await sleep(reduceMotion ? 0 : 4300);
     setBalance(d.balance);
     $('#w-res').innerHTML = soloResult(d.win, bet);
   } catch (e) { errToast(e); }
@@ -1118,6 +1152,12 @@ function renderGame(g) {
   $('#g-opp-name').textContent = g.opp.name; $('#g-opp-av').textContent = initial(g.opp.name);
   $('#g-me').classList.toggle('turn', !g.finished && g.your_turn);
   $('#g-opp').classList.toggle('turn', !g.finished && g.opp_turn);
+  if (!g.finished && g.your_turn && (!prev || !prev.your_turn)) {
+    const seat = $('#g-me');
+    seat.classList.remove('turn-flash');
+    void seat.offsetWidth;
+    seat.classList.add('turn-flash');
+  }
   $('#g-status').innerHTML = statusText(g) + (g.finished ? '' : '<span class="t"></span>');
   $('#g-leave').classList.toggle('hidden', g.finished);
   if (prev && !prev.your_turn && g.your_turn && !g.finished) haptic('medium');
@@ -1340,7 +1380,10 @@ async function boot() {
   }
   setInterval(() => { if (S.screen === 'home' && !S.authFailed && !S.maintenance && document.visibilityState === 'visible') api('balance').catch(() => {}); }, 20000);
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.screen === 'game' && S.gameId && !(S.game && S.game.finished)) pollGame(); });
+document.addEventListener('visibilitychange', () => {
+  document.documentElement.classList.toggle('page-hidden', document.hidden);
+  if (document.visibilityState === 'visible' && S.screen === 'game' && S.gameId && !(S.game && S.game.finished)) pollGame();
+});
 boot();
 </script>
 </body>
